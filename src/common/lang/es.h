@@ -86,8 +86,8 @@
 [STR_QM_SET] = "GUARDAR",
 [STR_QM_12_HOUR] = "12 HORAS",
 [STR_QM_24_HOUR] = "24 HORAS",
-[STR_QM_RELEASE] = "Versión",
-[STR_QM_VERSION] = "Compilación",
+[STR_QM_RELEASE] = "Compilación",   // version.txt line 1: MIAUI-<date> (kind)
+[STR_QM_VERSION] = "Versión",       // version.txt last line: 2.2.0
 [STR_QM_MODEL] = "Modelo",
 
 [STR_NB_ACCEPT] = "ACEPTAR",
