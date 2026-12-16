@@ -20,6 +20,7 @@ This is a heavily optimized, highly opinionated OS designed to maximize performa
 - [🧠 Smart Memory Management (On-Demand SWAP)](#-smart-memory-management-on-demand-swap)
 - [🧰 Built-in Helper Apps](#-built-in-helper-apps)
 - [💾 After Flashing the SD Card](#-after-flashing-the-sd-card)
+- [💿 Multi-disc games (PS1 and others)](#-multi-disc-games-ps1-and-others)
 - [🤝 Contributing & Feedback](#contributing--feedback)
 - [❓ Frequently Asked Questions](#-frequently-asked-questions-faq)
  
@@ -152,6 +153,44 @@ A newly flashed card uses only the image's size, and the rest of the card sits e
 5. Wait for "Processing...", then press **A** when the console asks. It restarts.
 6. On the next boot, the console is ready to play!
 7. Done! To check, open **SD Tool** again. The expand option is gone.
+
+## 💿 Multi-disc games (PS1 and others)
+MiaUI handles multi-disc games with an .m3u playlist.
+
+1. Make a folder named after the game inside the system folder. Put the discs inside it, plus an .m3u file with the same name as the folder:
+```
+Roms/Sony PlayStation (PS)/
+└── Final Fantasy VII (USA)/
+    ├── Final Fantasy VII (USA).m3u
+    ├── Final Fantasy VII (USA) (Disc 1).chd
+    ├── Final Fantasy VII (USA) (Disc 2).chd
+    └── Final Fantasy VII (USA) (Disc 3).chd
+```
+
+2. The .m3u is a text file that lists the disc files, one per line, in order:
+``` 
+Final Fantasy VII (USA) (Disc 1).chd
+Final Fantasy VII (USA) (Disc 2).chd
+Final Fantasy VII (USA) (Disc 3).chd
+```
+Both .chd and .cue discs work. With .cue, list the .cue files, not the .bin files.
+
+Floppy-disk and tapes systems works the same for computers like the Amstrad CPC or Spectrum ZX. Put the .dsk/.tap files in the game's folder and list them in the .m3u (for example "Side A", "Side B"), then swap disks from the menu with Left/Right.
+```
+Roms/Amstrad CPC (CPC)/
+└── Game Name/
+    ├── Game Name.m3u
+    ├── Game Name (Side A).dsk
+    └── Game Name (Side B).dsk
+```
+
+3. Playing:
+
+The folder shows up as one game in the list. Opening it starts with the first disc, or the last disc you played.
+When the game asks for another disc, press MENU. The first row (Continue) shows **Disc 1**: change the disc with Left/Right, then press A to keep playing.
+Save states remember which disc was in use, so loading one switches to the right disc.
+
+Note: If the .m3u name doesn't match the folder name exactly, the discs show up as separate games and you can't swap discs from the menu.
 
 ## Contributing & Feedback
 This project is a personal hobby and a labor of love for a handheld I truly enjoy. 
