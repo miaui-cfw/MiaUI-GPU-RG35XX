@@ -78,6 +78,11 @@ enum {
 void RA_setNotify(int mode);
 void RA_setChime(int enabled);
 
+// Posts a general toast (eg. a save state refused) through the same queue and
+// notification setting as the achievement messages. Does nothing without an
+// active game.
+void RA_notice(const char* text);
+
 // Currently active toast, or NULL when there is nothing to draw.
 const char* RA_getMessage(void);
 

@@ -69,6 +69,8 @@ enum {
 	ASSET_CHECKED, // the Collections screen: the game is in this list
 	ASSET_UNCHECKED,
 	ASSET_WRENCH, // the Quick Menu's Tools
+	ASSET_CAT, // the Quick Menu's About: the boot charging screen's cat, its head
+	ASSET_BATTERY_SLOW, // in place of the bolt while a weak adapter charges slowly (kernel charge_limited)
 };
 
 typedef struct GFX_Fonts {
@@ -127,6 +129,7 @@ SDL_Surface* GFX_init(int mode); // the screen; exits if the GPU can't draw the 
 #define GFX_setNearestNeighbor PLAT_setNearestNeighbor // (int enabled)
 #define GFX_setSharpness PLAT_setSharpness // (int sharpness)
 #define GFX_initGameOverlay PLAT_initGameOverlay
+#define GFX_quitGameOverlay PLAT_quitGameOverlay // frees the bezel: nothing drawn until it is loaded again
 #define GFX_blitGameOverlay PLAT_uiDrawGameOverlay // (SDL_Surface* dst) the bezel over all of dst, if there is one
 void GFX_setMode(int mode);
 int GFX_hdmiChanged(void);
@@ -268,6 +271,9 @@ void VIB_setStrength(int strength);
 
 void IO_writeFile(const char* path, void* data, size_t size); // queues it; takes ownership of data (malloc'd)
  int IO_writeFileNow(const char* path, const void* data, size_t size); // same, on this thread; 0 on success
+void* IO_mapState(const char* path, size_t size, int* fd); // path.tmp created at size and mapped shared; NULL if not
+void IO_commitMapped(const char* path, void* map, size_t size, int fd); // queues sync + unmap + rename over path; takes ownership
+void IO_dropMapped(const char* path, void* map, size_t size, int fd); // unmap and remove path.tmp
 void IO_flush(void); // returns once everything queued so far is on disk
 void IO_quit(void);  // flush, then stop the writer thread
 
@@ -309,6 +315,7 @@ void USB_reloadMode(void); // the file changed: read it again
 int USB_hasNetwork(int mode);
 
 int PWR_isCharging(void);
+int PWR_isChargeLimited(void);
 int PWR_getBattery(void);
 
 enum {
@@ -391,12 +398,15 @@ void PLAT_flip(SDL_Surface* screen, int sync);
 void PLAT_repeatFrame(void);
 
 void PLAT_initGameOverlay(const char* ovl_path);
+void PLAT_quitGameOverlay(void);
 SDL_Surface* PLAT_initOverlay(void); // the battery pill's render target
 void PLAT_quitOverlay(void);
 void PLAT_enableOverlay(int enable);
 	
 #define PWR_LOW_CHARGE 10
 void PLAT_getBatteryStatus(int* is_charging, int* charge); // 0,1 and 0,10,20,40,60,80,100
+int PLAT_isChargeLimited(void); // 1 while the kernel lowers the charge current of a weak adapter
+void PLAT_waitBatteryEvent(int timeout_ms); // returns on a charge_limited change or after timeout_ms
 void PLAT_enableBacklight(int enable);
 void PLAT_powerOff(void);
 	

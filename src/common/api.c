@@ -109,6 +109,8 @@ static SDL_Rect asset_rects[] = {
     [ASSET_CHECKED]          = (SDL_Rect){SCALE4(82,64,10,10)},
     [ASSET_UNCHECKED]        = (SDL_Rect){SCALE4(95,64,10,10)},
     [ASSET_WRENCH]           = (SDL_Rect){SCALE4(108,64,10,10)},
+    [ASSET_CAT]              = (SDL_Rect){SCALE4(  1,77,10,10)},
+    [ASSET_BATTERY_SLOW]     = (SDL_Rect){SCALE4( 11,74,13, 6)}, // tools/make_slow_badge.py
 };
 // the flat colour of each asset that is stretched with a fill
 static const SDL_Color asset_colors[ASSET_COLORS] = {
@@ -137,6 +139,7 @@ static struct PWR_Context {
     
     pthread_t battery_pt;
     int is_charging;
+    int is_limited; // charging slowly: the kernel lowered the current of a weak adapter
     int charge;
     int should_warn;
 
@@ -651,7 +654,12 @@ void GFX_blitBattery(SDL_Surface* dst, SDL_Rect* dst_rect) {
     
     if (pwr.is_charging) {
         GFX_blitAsset(ASSET_BATTERY, NULL, dst, &(SDL_Rect){x,y});
-        GFX_blitAsset(ASSET_BATTERY_BOLT, NULL, dst, &(SDL_Rect){x+SCALE1(3),y+SCALE1(2)});
+        if (pwr.is_limited) {
+            // the SLOW bar is 1 px wider than the bolt on each side
+            int dx = (asset_rects[ASSET_BATTERY_SLOW].w - asset_rects[ASSET_BATTERY_BOLT].w) / 2;
+            GFX_blitAsset(ASSET_BATTERY_SLOW, NULL, dst, &(SDL_Rect){x+SCALE1(3)-dx,y+SCALE1(2)});
+        }
+        else GFX_blitAsset(ASSET_BATTERY_BOLT, NULL, dst, &(SDL_Rect){x+SCALE1(3),y+SCALE1(2)});
     }
     else {
         int percent = pwr.charge;
@@ -1805,8 +1813,9 @@ int VIB_getStrength(void) {
 
 typedef struct IO_Job {
     struct IO_Job* next;
-    void*  data;
+    void*  data;          // a malloc'd buffer, or the mapping of path.tmp when fd >= 0
     size_t size;
+    int    fd;            // -1, or path.tmp that data maps (IO_commitMapped)
     char   path[MAX_PATH];
 } IO_Job;
 
@@ -1825,6 +1834,27 @@ static struct IO_Context {
     .work = PTHREAD_COND_INITIALIZER,
     .idle = PTHREAD_COND_INITIALIZER,
 };
+
+/**
+ * @brief fsyncs the directory that holds path: a rename in it is a change to the directory, so that has
+ *        to reach the card too.
+ *
+ * @param path  The file whose directory is synced.
+ */
+static void IO_syncDir(const char* path) {
+    char dir[MAX_PATH];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char* slash = strrchr(dir, '/');
+    if (slash) {
+        if (slash == dir) slash[1] = '\0'; // file in /
+        else slash[0] = '\0';
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            fsync(dfd);
+            close(dfd);
+        }
+    }
+}
 
 int IO_writeFileNow(const char* path, const void* data, size_t size) {
     char tmp[MAX_PATH + 8];
@@ -1856,19 +1886,88 @@ int IO_writeFileNow(const char* path, const void* data, size_t size) {
         return -1;
     }
 
-    // the rename is a change to the directory, so that has to reach the card too
-    char dir[MAX_PATH];
-    snprintf(dir, sizeof(dir), "%s", path);
-    char* slash = strrchr(dir, '/');
-    if (slash) {
-        if (slash == dir) slash[1] = '\0'; // file in /
-        else slash[0] = '\0';
-        int dfd = open(dir, O_RDONLY | O_DIRECTORY);
-        if (dfd >= 0) {
-            fsync(dfd);
-            close(dfd);
-        }
+    IO_syncDir(path);
+    return 0;
+}
+
+/**
+ * @brief Creates path.tmp at its full size and maps it, for a save state to be serialised straight into.
+ *
+ * The state's pages are then the file's own page cache: the kernel writes them out and frees them under
+ * memory pressure, where a malloc'd buffer stays resident until it is written (a PSP state is ~40 MB on a
+ * 256 MB console). The blocks are reserved first, so a full card fails here instead of as a SIGBUS while
+ * the core writes into the mapping. The mapping reads as zeros, like the calloc'd buffer it replaces.
+ *
+ * @param path    The final path; the mapping is of path.tmp.
+ * @param size    Bytes to map.
+ * @param fd_out  Receives the open descriptor of path.tmp.
+ * @return The mapping, or NULL (nothing left behind) if it couldn't be made.
+ */
+void* IO_mapState(const char* path, size_t size, int* fd_out) {
+    char tmp[MAX_PATH + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        LOG_error("IO: can't open %s: %s\n", tmp, strerror(errno));
+        return NULL;
     }
+    int err = posix_fallocate(fd, 0, (off_t)size);
+    if (err) {
+        LOG_error("IO: can't reserve %zu bytes for %s: %s\n", size, tmp, strerror(err));
+        close(fd);
+        unlink(tmp);
+        return NULL;
+    }
+    void* map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        LOG_error("IO: can't map %s: %s\n", tmp, strerror(errno));
+        close(fd);
+        unlink(tmp);
+        return NULL;
+    }
+    *fd_out = fd;
+    return map;
+}
+
+/**
+ * @brief Throws away a mapping from IO_mapState: unmaps it and removes path.tmp.
+ *
+ * @param path  The final path given to IO_mapState.
+ * @param map   The mapping.
+ * @param size  Its size.
+ * @param fd    Its descriptor.
+ */
+void IO_dropMapped(const char* path, void* map, size_t size, int fd) {
+    char tmp[MAX_PATH + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    munmap(map, size);
+    close(fd);
+    unlink(tmp);
+}
+
+/**
+ * @brief Puts a mapping from IO_mapState on the card and renames it over path (sync, unmap, rename).
+ *
+ * Atomic like IO_writeFileNow: on any failure the old file at path is left as it was.
+ *
+ * @return 0 on success.
+ */
+static int IO_commitMappedNow(const char* path, void* map, size_t size, int fd) {
+    char tmp[MAX_PATH + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    int ok = msync(map, size, MS_SYNC) == 0;
+    munmap(map, size);
+    if (fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
+
+    if (!ok || rename(tmp, path) != 0) {
+        LOG_error("IO: writing %s failed: %s\n", path, strerror(errno));
+        unlink(tmp);
+        return -1;
+    }
+    IO_syncDir(path);
     return 0;
 }
 
@@ -1885,8 +1984,11 @@ static void* IO_thread(void* arg) {
         io.busy = 1;
         pthread_mutex_unlock(&io.lock);
 
-        IO_writeFileNow(job->path, job->data, job->size);
-        free(job->data);
+        if (job->fd >= 0) IO_commitMappedNow(job->path, job->data, job->size, job->fd);
+        else {
+            IO_writeFileNow(job->path, job->data, job->size);
+            free(job->data);
+        }
         free(job);
 
         pthread_mutex_lock(&io.lock);
@@ -1903,6 +2005,7 @@ void IO_writeFile(const char* path, void* data, size_t size) {
         job->next = NULL;
         job->data = data;
         job->size = size;
+        job->fd = -1;
         snprintf(job->path, sizeof(job->path), "%s", path);
 
         pthread_mutex_lock(&io.lock);
@@ -1911,8 +2014,9 @@ void IO_writeFile(const char* path, void* data, size_t size) {
             // A newer copy of a file that is still waiting replaces it, so
             // saving the same slot twice in a row only writes once. One that
             // is already being written isn't in the queue: this goes after it.
+            // (A mapped one is never replaced: its .tmp is the data.)
             for (IO_Job* j = io.head; j; j = j->next) {
-                if (strcmp(j->path, job->path)) continue;
+                if (j->fd >= 0 || strcmp(j->path, job->path)) continue;
                 free(j->data);
                 j->data = data;
                 j->size = size;
@@ -1934,6 +2038,45 @@ void IO_writeFile(const char* path, void* data, size_t size) {
     // no worker: still atomic, just not in the background
     IO_writeFileNow(path, data, size);
     free(data);
+}
+
+/**
+ * @brief Queues a mapping from IO_mapState to be put on the card and renamed over path, in the background
+ *        like IO_writeFile. Takes ownership of the mapping and the descriptor.
+ *
+ * Mapped jobs aren't merged with a later save of the same path (their .tmp is the data): call IO_flush
+ * before mapping path again.
+ *
+ * @param path  The final path given to IO_mapState.
+ * @param map   The mapping.
+ * @param size  Its size.
+ * @param fd    Its descriptor.
+ */
+void IO_commitMapped(const char* path, void* map, size_t size, int fd) {
+    IO_Job* job = malloc(sizeof(IO_Job));
+    if (job) {
+        job->next = NULL;
+        job->data = map;
+        job->size = size;
+        job->fd = fd;
+        snprintf(job->path, sizeof(job->path), "%s", path);
+
+        pthread_mutex_lock(&io.lock);
+        if (!io.running && pthread_create(&io.thread, NULL, IO_thread, NULL) == 0) io.running = 1;
+        if (io.running) {
+            if (io.tail) io.tail->next = job;
+            else io.head = job;
+            io.tail = job;
+            pthread_cond_signal(&io.work);
+            pthread_mutex_unlock(&io.lock);
+            return;
+        }
+        pthread_mutex_unlock(&io.lock);
+        free(job);
+    }
+
+    // no worker: still atomic, just not in the background
+    IO_commitMappedNow(path, map, size, fd);
 }
 
 void IO_flush(void) {
@@ -1972,8 +2115,12 @@ static void PWR_initOverlay(void) {
     GFX_blitBattery(pwr.overlay, NULL);
 }
 
+/**
+ * @brief Reads the battery state: charging, charging slowly (weak adapter) and charge level.
+ */
 static void PWR_updateBatteryStatus(void) {
     PLAT_getBatteryStatus(&pwr.is_charging, &pwr.charge);
+    pwr.is_limited = pwr.is_charging && PLAT_isChargeLimited();
     PLAT_enableOverlay(pwr.should_warn && pwr.charge<=PWR_LOW_CHARGE);
 }
 
@@ -1981,7 +2128,8 @@ static void* PWR_monitorBattery(void *arg) {
     while(1) {
         // TODO: the frequency of checking could depend on whether 
         // we're in game (less frequent) or menu (more frequent)
-        sleep(5);
+        // every 5 s as before, or at once when the kernel signals charge_limited
+        PLAT_waitBatteryEvent(5000);
         PWR_updateBatteryStatus();
     }
     return NULL;
@@ -2033,6 +2181,7 @@ void PWR_update(int* _dirty, int* _show_setting, PWR_callback_t before_sleep, PW
     static uint32_t mod_unpressed_at = 0; // timestamp of last time settings modifier key was NOT down
     
     static int was_charging = -1;
+    static int was_limited = 0;
     if (was_charging==-1) was_charging = pwr.is_charging;
 
     uint32_t now = SDL_GetTicks();
@@ -2041,8 +2190,10 @@ void PWR_update(int* _dirty, int* _show_setting, PWR_callback_t before_sleep, PW
     #define CHARGE_DELAY 1000
     if (dirty || now-checked_charge_at>=CHARGE_DELAY) {
         int is_charging = pwr.is_charging;
-        if (was_charging!=is_charging) {
+        int is_limited = pwr.is_limited;
+        if (was_charging!=is_charging || was_limited!=is_limited) {
             was_charging = is_charging;
+            was_limited = is_limited;
             dirty = 1;
         }
         checked_charge_at = now;
@@ -2256,6 +2407,13 @@ int USB_hasNetwork(int mode) {
 // updated by PWR_updateBatteryStatus()
 int PWR_isCharging(void) {
     return pwr.is_charging;
+}
+/**
+ * @brief Whether it is charging slowly: the kernel lowered the charge current of a weak adapter.
+ * @return 1 or 0.
+ */
+int PWR_isChargeLimited(void) {
+    return pwr.is_limited;
 }
 int PWR_getBattery(void) { // 10-100 in 10-20% fragments
     return pwr.charge;

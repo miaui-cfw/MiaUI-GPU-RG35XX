@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <poll.h>
 #include <linux/fb.h>
 #include <string.h>
 
@@ -1761,12 +1762,18 @@ void PLAT_initSurfaceOverlay(const char* filename, int mode) {
 	ovl_game.enabled = 1;
 }
 
+/**
+ * @brief Frees the game overlay (bezel): its surface and texture. Nothing is drawn until
+ *        PLAT_initGameOverlay loads one again, which minarch does when its option goes back on.
+ */
 void PLAT_quitGameOverlay(void) {
 	if (ovl_game.surface) {
 		SDL_FreeSurface(ovl_game.surface);
 		ovl_game.surface = NULL;
 	}
 	glDeleteTextures(1, &ovl_game.tex);
+	ovl_game.tex = 0;
+	ovl_game.enabled = 0;
 }
 
 // -------------------------------------------------------------------------
@@ -1785,6 +1792,41 @@ void PLAT_getBatteryStatus(int* is_charging, int* charge) {
 	else if (i > 20) *charge =  40;
 	else if (i > 10) *charge =  20;
 	else             *charge =  10;
+}
+
+#define CHARGE_LIMITED_PATH "/sys/class/power_supply/battery/charge_limited"
+
+/**
+ * @brief Whether the kernel lowers the charge current of a weak adapter (patch 0029's charge_limited).
+ * @return 1 or 0; 0 on kernels without the attribute.
+ */
+int PLAT_isChargeLimited(void) {
+	return exists(CHARGE_LIMITED_PATH) && getInt(CHARGE_LIMITED_PATH) == 1;
+}
+
+/**
+ * @brief Waits for the kernel's charge_limited event, at most timeout_ms.
+ * @param timeout_ms The longest wait.
+ *
+ * The kernel calls sysfs_notify() when charge_limited changes, which wakes poll() (POLLPRI): no extra wake-ups, the
+ * battery thread keeps its 5 s rhythm. The file must be read before each poll() to arm it. Without the attribute
+ * (older kernels) it just sleeps.
+ */
+void PLAT_waitBatteryEvent(int timeout_ms) {
+	static int fd = -2;
+	char buf[8];
+	if (fd == -2) fd = open(CHARGE_LIMITED_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		poll(NULL, 0, timeout_ms);
+		return;
+	}
+	lseek(fd, 0, SEEK_SET);
+	if (read(fd, buf, sizeof(buf)) < 0) {
+		poll(NULL, 0, timeout_ms);
+		return;
+	}
+	struct pollfd p = { .fd = fd, .events = POLLPRI | POLLERR };
+	poll(&p, 1, timeout_ms);
 }
 
 void PLAT_enableBacklight(int enable) {

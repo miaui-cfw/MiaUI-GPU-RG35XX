@@ -800,6 +800,7 @@ static uint32_t ra_consoleIdForTag(const char* tag, const char* rom_path) {
     // tools/ra_fetch.py carries the same table and must stay in sync with it, and
     // so does the web manager's /api/hash (external/rust/miaui-web-manager).
     static const struct { const char* tag; uint32_t console_id; } map[] = {
+        { "A7800",     RC_CONSOLE_ATARI_7800 },  // ProSystem core
         { "BMSX",      RC_CONSOLE_MSX },
         { "CPC",       RC_CONSOLE_AMSTRAD_PC },
         { "FC",        RC_CONSOLE_NINTENDO },
@@ -813,6 +814,7 @@ static uint32_t ra_consoleIdForTag(const char* tag, const char* rom_path) {
         { "MD32X",     RC_CONSOLE_SEGA_32X },
         { "MDCD",      RC_CONSOLE_SEGA_CD },
         { "N64",       RC_CONSOLE_NINTENDO_64 },
+        { "NDS",       RC_CONSOLE_NINTENDO_DS },  // the DraStic core: main RAM + DTCM via SET_MEMORY_MAPS
         { "NGP",       RC_CONSOLE_NEOGEO_POCKET },
         { "NGPC",      RC_CONSOLE_NEOGEO_POCKET },
         { "PCE",       RC_CONSOLE_PC_ENGINE },
@@ -1057,6 +1059,19 @@ int RA_wipeProgress(void) {
     ra_postMsg(RA_MSG_GENERAL, "0   0/%u", ra.total);
 
     return activated>0;
+}
+
+/**
+ * @brief Posts a general toast from minarch (eg. a refused save state).
+ *
+ * Goes through the same queue and the same notification setting as the
+ * achievement messages.
+ *
+ * @param text  Message to show; ignored without an active game.
+ */
+void RA_notice(const char* text) {
+    if (!ra.active || !text) return;
+    ra_postMsg(RA_MSG_GENERAL, "%s", text);
 }
 
 const char* RA_getMessage(void) {

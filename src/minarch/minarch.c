@@ -9,7 +9,11 @@
 #include <libgen.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <limits.h>
 #include <errno.h>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <zlib.h>
 
 #include <ctype.h>
@@ -34,11 +38,27 @@ enum {
     SCALE_COUNT,
 };
 
+// FE_OPT_POSITION: where the picture sits when it is shorter than the screen
+enum {
+    POSITION_CENTER,
+    POSITION_TOP,
+    POSITION_BOTTOM,
+    POSITION_COUNT,
+};
+
 void __log_finite(void){}
 
 // default frontend options
 static int screen_scaling = SCALE_ASPECT;
 static int screen_sharpness = SHARPNESS_CRISP;
+static int screen_position = POSITION_CENTER;
+// the pak's overlay.png: shown when the global switch (minui's Quick Menu,
+// read from msettings at boot) and this system's or game's own are both on
+static int overlays_enabled = 1; // the global switch
+static int overlay_game = 1;     // FE_OPT_OVERLAY
+static int overlay_exists = 0;   // the pak has an overlay.png (ovl_path)
+static int overlay_loaded = 0;   // it is in a texture now
+static char ovl_path[MAX_PATH];
 static int prevent_tearing = 1; // lenient
 static int sync_to = 0; // FE_OPT_SYNC: 0 video, 1 audio
 static int show_debug = 0;
@@ -457,6 +477,53 @@ static void Game_changeDisc(char* path) {
     putFile(CHANGE_DISC_PATH, path); // MinUI still needs to know this to update recents.txt
 }
 
+// Discs the core holds itself (no .m3u), e.g. the sides of a Famicom Disk
+// System image: they are swapped through the core's disk control interface.
+// The drive stays empty for a moment between the eject and the insert, as
+// when a player swaps a real disk: games that wait to see the drive empty
+// before they read the new side would never notice an instant swap.
+#define DISC_SWAP_FRAMES 60 // ~1 s with the drive empty
+static int disc_insert_frames = 0; // frames left before the selected disc goes in, 0 = none pending
+
+/**
+ * @brief Inserts the disc a core disc swap left waiting, right away.
+ *
+ * Called before a state is written or read, so the state never holds an
+ * empty drive that nothing would fill later.
+ */
+static void Disc_insertNow(void) {
+    if (!disc_insert_frames) return;
+    disc_insert_frames = 0;
+    disk_control_ext.set_eject_state(false);
+}
+
+/**
+ * @brief Swaps to another of the discs the core holds: ejects now, inserts DISC_SWAP_FRAMES later.
+ * @param index 0-based image index in the core's list.
+ */
+static void Disc_swapCore(int index) {
+    Disc_insertNow(); // a swap still waiting finishes first
+    disk_control_ext.set_eject_state(true);
+    if (disk_control_ext.set_image_index(index)) {
+        disc_insert_frames = DISC_SWAP_FRAMES;
+        LOG_info("Disc: image %i selected, drive empty for %i frames\n", index, DISC_SWAP_FRAMES);
+    }
+    else {
+        LOG_error("Disc: the core refused image %i, the old disc goes back in\n", index);
+        disk_control_ext.set_eject_state(false);
+    }
+}
+
+/**
+ * @brief Counts down a pending core disc insert; call once per emulated frame while one is pending.
+ */
+static void Disc_tick(void) {
+    if (--disc_insert_frames == 0) {
+        disk_control_ext.set_eject_state(false);
+        LOG_info("Disc: inserted\n");
+    }
+}
+
 ///////////////////////////////////////
 // Definimos un tipo para el hash (32 bits es suficiente para esto)
 typedef unsigned long sram_hash_t;
@@ -590,44 +657,433 @@ static void RTC_write(void) {
 }
 
 ///////////////////////////////////////
+// Crash save: the game's save (SRAM) and RTC reach the card even when minarch
+// dies with the content loaded - a crash in the core or in minarch (SIGSEGV,
+// SIGBUS, SIGILL, SIGFPE, abort) or being killed (SIGTERM, SIGHUP, SIGINT,
+// SIGQUIT). The normal policy is untouched: the save is written on quit only;
+// this runs only on the way down, and costs nothing per frame.
+//
+// Everything in the handler is async-signal-safe (open/write/fsync/rename/
+// link): the paths are built beforehand, in Crash_arm. Cores that install
+// their own SIGSEGV handler (fastmem JITs) take that signal over; most chain
+// to the previous handler, which is this one, for the faults they don't own.
+
+static struct {
+    volatile sig_atomic_t armed;  // content loaded: there is a save to protect
+    volatile sig_atomic_t busy;   // a handler is running
+    volatile pid_t tid;           // the thread that runs it
+    char sav[MAX_PATH], sav_tmp[MAX_PATH + 16], sav_bak[MAX_PATH + 16];
+    char rtc[MAX_PATH], rtc_tmp[MAX_PATH + 16];
+    char dir[MAX_PATH];
+    void* frontend[NSIG];         // each signal's handler once SDL is up (Crash_noteFrontend)
+} crash;
+
+static const int crash_signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTERM, SIGHUP, SIGINT, SIGQUIT };
+static char crash_altstack[64 * 1024]; // a stack overflow on the main thread still gets a handler
+
+/**
+ * @brief Writes a string to stderr from a signal handler.
+ * @param s NUL-terminated message.
+ */
+static void Crash_say(const char* s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    if (write(STDERR_FILENO, s, n) < 0) {}
+}
+
+/**
+ * @brief Writes a buffer to path through tmp: write, fsync, rename (async-signal-safe).
+ * @param path Final file. @param tmp Scratch file beside it. @param data Bytes. @param size Byte count.
+ * @return 0 when the file is on the card, -1 otherwise (the old file is left as it was).
+ */
+static int Crash_writeFile(const char* path, const char* tmp, const void* data, size_t size) {
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return -1;
+    const char* p = data;
+    size_t left = size;
+    while (left) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        p += n;
+        left -= n;
+    }
+    int ok = !left && fsync(fd) == 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Saves SRAM (only if it changed since the last read/write) and RTC, from a signal handler.
+ *
+ * The previous .sav is kept as .sav.bak first: a crash can come in the middle of
+ * the game writing its save, and then the old one is the good one.
+ */
+static void Crash_save(void) {
+    size_t size = core.get_memory_size(RETRO_MEMORY_SAVE_RAM);
+    void* sram = size ? core.get_memory_data(RETRO_MEMORY_SAVE_RAM) : NULL;
+    if (sram && !(sram_hash_initialized && calculate_sram_hash(sram, size) == last_sram_hash)) {
+        unlink(crash.sav_bak);
+        if (link(crash.sav, crash.sav_bak) == 0 || errno == ENOENT) {
+            if (Crash_writeFile(crash.sav, crash.sav_tmp, sram, size) == 0) Crash_say("minarch: crash save: game save written\n");
+            else Crash_say("minarch: crash save: writing the game save FAILED\n");
+        }
+        else Crash_say("minarch: crash save: could not keep the old save, not overwriting it\n");
+    }
+    else if (sram) Crash_say("minarch: crash save: game save unchanged\n");
+
+    size_t rtc_size = core.get_memory_size(RETRO_MEMORY_RTC);
+    void* rtc = rtc_size ? core.get_memory_data(RETRO_MEMORY_RTC) : NULL;
+    if (rtc) Crash_writeFile(crash.rtc, crash.rtc_tmp, rtc, rtc_size);
+
+    int dfd = open(crash.dir, O_RDONLY | O_DIRECTORY); // the renames have to reach the card too
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+}
+
+/**
+ * @brief Fatal-signal handler: saves the game once, then lets the signal take the process down.
+ * @param sig The signal.
+ */
+static void Crash_handler(int sig) {
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    if (__sync_lock_test_and_set(&crash.busy, 1)) {
+        // the save itself faulted: give up on it
+        if (crash.tid == tid) {
+            signal(sig, SIG_DFL);
+            raise(sig);
+            return;
+        }
+        for (;;) pause(); // another thread is saving and will end the process
+    }
+    crash.tid = tid;
+    if (crash.armed) {
+        Crash_say(sig == SIGTERM || sig == SIGHUP || sig == SIGINT || sig == SIGQUIT
+                  ? "minarch: killed, saving the game\n" : "minarch: crashed, saving the game\n");
+        crash.armed = 0;
+        Crash_save();
+    }
+    signal(sig, SIG_DFL);
+    raise(sig); // blocked while we're here: delivered, with its default action, on return
+}
+
+/**
+ * @brief Installs the fatal-signal handlers. Called first thing in main, before SDL,
+ *        which then leaves SIGINT/SIGTERM alone (it only takes them while they're default).
+ */
+static void Crash_install(void) {
+    stack_t ss = { .ss_sp = crash_altstack, .ss_size = sizeof(crash_altstack), .ss_flags = 0 };
+    sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = Crash_handler;
+    sa.sa_flags = SA_ONSTACK;
+    sigfillset(&sa.sa_mask); // nothing else interrupts the save
+    for (unsigned i = 0; i < sizeof(crash_signals) / sizeof(crash_signals[0]); i++) sigaction(crash_signals[i], &sa, NULL);
+}
+
+/**
+ * @brief Returns the function a sigaction points at (sa_handler or sa_sigaction).
+ * @param sa The action. @return The handler address.
+ */
+static void* Crash_handlerOf(const struct sigaction* sa) {
+    return (sa->sa_flags & SA_SIGINFO) ? (void*)sa->sa_sigaction : (void*)sa->sa_handler;
+}
+
+/**
+ * @brief Records the handlers after SDL init. SDL's evdev keyboard code puts its own in
+ *        front of ours for SIGSEGV & co.; it restores the keyboard, then reinstates and
+ *        re-raises to ours, so those are fine and aren't reported later.
+ */
+static void Crash_noteFrontend(void) {
+    for (unsigned i = 0; i < sizeof(crash_signals) / sizeof(crash_signals[0]); i++) {
+        struct sigaction cur;
+        if (sigaction(crash_signals[i], NULL, &cur) == 0) crash.frontend[crash_signals[i]] = Crash_handlerOf(&cur);
+    }
+}
+
+/**
+ * @brief Arms the crash save for the loaded content: builds the paths the handler needs.
+ *        Called right after SRAM_read; logs which signals a core has taken over.
+ */
+static void Crash_arm(void) {
+    SRAM_getPath(crash.sav);
+    snprintf(crash.sav_tmp, sizeof(crash.sav_tmp), "%s.crash", crash.sav);
+    snprintf(crash.sav_bak, sizeof(crash.sav_bak), "%s.bak", crash.sav);
+    RTC_getPath(crash.rtc);
+    snprintf(crash.rtc_tmp, sizeof(crash.rtc_tmp), "%s.crash", crash.rtc);
+    snprintf(crash.dir, sizeof(crash.dir), "%s", core.saves_dir);
+    for (unsigned i = 0; i < sizeof(crash_signals) / sizeof(crash_signals[0]); i++) {
+        struct sigaction cur;
+        if (sigaction(crash_signals[i], NULL, &cur) == 0 && Crash_handlerOf(&cur) != crash.frontend[crash_signals[i]])
+            LOG_info("crash save: the core installed its own handler for signal %i (%p); it covers that signal only if the core chains to the previous one\n",
+                     crash_signals[i], Crash_handlerOf(&cur));
+    }
+    crash.armed = 1;
+}
+
+/**
+ * @brief Disarms the crash save before the content is unloaded (its memory goes away).
+ */
+static void Crash_disarm(void) {
+    crash.armed = 0;
+}
+
+///////////////////////////////////////
 
 static int state_slot = 0;
 static void State_getPath(char* filename) {
     sprintf(filename, "%s/%s.st%i", core.states_dir, game.name, state_slot);
 }
+
+///////////////////////////////////////
+// achievement seal
+//
+// Save states are hidden while achievements are active, but the power-off
+// autosave and minui's resume still work then. Without a check, resuming
+// would load any state into an achievements session, including one made
+// with achievements off (or with cheats), and the triggers would unlock on
+// that memory. So a state saved while achievements are active gets a
+// "<state>.ra" seal: a salted hash of its bytes. With achievements active,
+// only a state whose seal matches is loaded.
+
+#define STATE_SEAL_SALT 0x4E656B6FUL // "Neko"
+
+static int Hardcore_active(void);
+
+/**
+ * @brief Seal value of a save state: a salted FNV-1a over its bytes.
+ *
+ * Mixes a 32-bit word at a time (4x faster than bytes on the A9: a 16 MB
+ * N64 state hashes in ~15 ms), then the trailing bytes and the size.
+ *
+ * @param data  State bytes.
+ * @param size  Number of bytes.
+ * @return The 32-bit seal.
+ */
+static uint32_t State_sealOf(const void* data, size_t size) {
+    const uint8_t* p = (const uint8_t*)data;
+    uint32_t hash = 2166136261UL ^ STATE_SEAL_SALT;
+    size_t i = 0;
+    for (; i + 4 <= size; i += 4) {
+        uint32_t word;
+        memcpy(&word, p + i, 4);
+        hash = (hash ^ word) * 16777619UL;
+    }
+    for (; i < size; i++) hash = (hash ^ p[i]) * 16777619UL;
+    return (hash ^ (uint32_t)size) * 16777619UL;
+}
+
+// A short message for the player, shown in game in the achievement popup's pill (without the trophy).
+// A state that doesn't fit in memory says so this way, with or without achievements.
+#define NOTICE_FRAMES 180 // ~3 s
+// State memory guard (State_memoryKB): the lowmemorykiller's floor for the game, the margin kept on top,
+// and how much of a state a mapped save needs in RAM up front (1/STATE_MAPPED_SHARE: the kernel writes the
+// rest out and drops it as the core fills the file, past the 20% dirty limit the core simply waits)
+#define STATE_LMK_FLOOR_KB 6144
+#define STATE_MARGIN_KB 8192
+#define STATE_MAPPED_SHARE 4
+static struct {
+    char text[128];
+    int frames;   // left to show; counts down while it is on screen
+    uint32_t id;  // changes with every message, so the pill is drawn again
+} notice;
+
+/**
+ * @brief Shows a message in game for a few seconds (the popup pill, no trophy).
+ *
+ * @param text  The message, already translated.
+ */
+static void Notice_post(const char* text) {
+    snprintf(notice.text, sizeof(notice.text), "%s", text);
+    notice.frames = NOTICE_FRAMES;
+    notice.id++;
+}
+
+/**
+ * @brief How much memory a state save or load can count on, in KiB.
+ *
+ * Free memory plus the page cache the kernel can drop: file pages that aren't dirty or being written.
+ * Mapped ones count too: in GTA (PSP) nearly all the cache is mapped (code, libraries, the disc image) and
+ * the kernel still freed ~33 MiB of it in the middle of a save; it only reads them back later. Less the
+ * lowmemorykiller's floor for the game (6 MiB at adj 0): below it the game gets killed, and with no swap a
+ * big state past that point brings the kernel's OOM killer (a PSP state in GTA did, 2026-12-17).
+ *
+ * @return The estimate, or a huge value if /proc/meminfo can't be read (don't block saving on that).
+ */
+static long State_memoryKB(void) {
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (!f) return LONG_MAX;
+    long free_kb = 0, active_file = 0, inactive_file = 0, dirty = 0, writeback = 0;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        long v;
+        if      (sscanf(line, "MemFree: %ld", &v)==1) free_kb = v;
+        else if (sscanf(line, "Active(file): %ld", &v)==1) active_file = v;
+        else if (sscanf(line, "Inactive(file): %ld", &v)==1) inactive_file = v;
+        else if (sscanf(line, "Dirty: %ld", &v)==1) dirty = v;
+        else if (sscanf(line, "Writeback: %ld", &v)==1) writeback = v;
+    }
+    fclose(f);
+    long droppable = active_file + inactive_file - dirty - writeback;
+    if (droppable < 0) droppable = 0;
+    return free_kb + droppable - STATE_LMK_FLOOR_KB;
+}
+
+/**
+ * @brief Path of a state's seal file: the state path plus ".ra".
+ *
+ * @param state_path  Path of the state file.
+ * @param out         Receives the seal path (MAX_PATH bytes).
+ */
+static void State_sealPath(const char* state_path, char* out) {
+    snprintf(out, MAX_PATH, "%s.ra", state_path);
+}
+
+/**
+ * @brief Seals the state about to be written, or drops a stale seal.
+ *
+ * With achievements active the seal is queued on the writer thread after the
+ * state itself. Otherwise any old seal of the slot is removed: the slot now
+ * holds a state made without achievements.
+ *
+ * @param state_path  Path of the state file.
+ * @param data        State bytes as serialised.
+ * @param size        Number of bytes.
+ */
+static void State_seal(const char* state_path, const void* data, size_t size) {
+    char seal_path[MAX_PATH];
+    State_sealPath(state_path, seal_path);
+    if (!Hardcore_active()) {
+        unlink(seal_path);
+        return;
+    }
+    char* text = malloc(16);
+    if (!text) return;
+    int len = snprintf(text, 16, "%08x\n", State_sealOf(data, size));
+    IO_writeFile(seal_path, text, (size_t)len);
+}
+
+/**
+ * @brief Whether a state may be loaded into this session.
+ *
+ * Anything goes without achievements. With them, the state needs a seal
+ * file that matches its bytes.
+ *
+ * @param state_path  Path of the state file.
+ * @param data        State bytes as read.
+ * @param size        Number of bytes read.
+ * @return 1 if the state may be loaded, 0 if not.
+ */
+static int State_sealOk(const char* state_path, const void* data, size_t size) {
+    if (!Hardcore_active()) return 1;
+    char seal_path[MAX_PATH];
+    State_sealPath(state_path, seal_path);
+    char text[16] = "";
+    getFile(seal_path, text, sizeof(text)); // stays "" if there is no seal
+    uint32_t want = 0;
+    if (sscanf(text, "%8x", &want) != 1) return 0;
+    return want == State_sealOf(data, size);
+}
+/**
+ * @brief Maps a state file for loading: state_size bytes, the file at the start and zeros after it.
+ *
+ * Like reading it into a zeroed buffer of the core's size (some cores report the wrong size at first, eg.
+ * mgba: Wario Land 4, so the file may be shorter), without the buffer: the file's pages are page cache the
+ * kernel can drop, and the zero tail is untouched anonymous memory. Private, so a core that writes into the
+ * buffer gets its own copy of those pages.
+ *
+ * @param fd          The open state file.
+ * @param state_size  The core's state size.
+ * @param file_bytes  Receives how many bytes of the file are in the mapping.
+ * @return The mapping (munmap with state_size), or MAP_FAILED.
+ */
+static void* State_mapForLoad(int fd, size_t state_size, size_t* file_bytes) {
+    struct stat st;
+    if (fstat(fd, &st)!=0) return MAP_FAILED;
+    size_t from_file = (size_t)st.st_size < state_size ? (size_t)st.st_size : state_size;
+
+    void* map = mmap(NULL, state_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map==MAP_FAILED) return MAP_FAILED;
+    if (from_file && mmap(map, from_file, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0)==MAP_FAILED) {
+        munmap(map, state_size);
+        return MAP_FAILED;
+    }
+    madvise(map, state_size, MADV_SEQUENTIAL);
+    *file_bytes = from_file;
+    return map;
+}
+
+/**
+ * @brief Loads the state in the selected slot.
+ *
+ * The file is mapped (State_mapForLoad) and handed to the core as is, so a big state is never read into a
+ * buffer of its own. Only if it can't be mapped is it read into a zeroed buffer, as before; without the
+ * memory for that buffer the load is skipped with a notice.
+ */
 static void State_read(void) { // from picoarch
     size_t state_size = core.serialize_size();
     if (!state_size) return;
+    Disc_insertNow(); // never leave a pending core disc swap half done
 
     // a save of this slot may still be on its way to the card
     IO_flush();
 
-    FILE *state_file = NULL;
-    void *state = calloc(1, state_size);
-    if (!state) {
-        LOG_error("Couldn't allocate memory for state\n");
-        goto error;
-    }
-
     char filename[MAX_PATH];
     State_getPath(filename);
-    
-    state_file = fopen(filename, "r");
-    if (!state_file) {
+
+    int fd = open(filename, O_RDONLY);
+    if (fd < 0) {
         if (state_slot!=8) { // st8 is a default state in MiniUI and may not exist, that's okay
             LOG_error("Error opening state file: %s (%s)\n", filename, strerror(errno));
         }
-        goto error;
+        return;
     }
-    
-    // some cores report the wrong serialize size initially for some games, eg. mgba: Wario Land 4
-    // so we allow a size mismatch as long as the actual size fits in the buffer we've allocated
-    if (state_size < fread(state, 1, state_size, state_file)) {
-        LOG_error("Error reading state data from file: %s (%s)\n", filename, strerror(errno));
+    size_t state_read = 0;
+    void* map = State_mapForLoad(fd, state_size, &state_read);
+    close(fd); // the mapping keeps the file
+
+    void* state = NULL;
+    if (map==MAP_FAILED) {
+        long avail_kb = State_memoryKB();
+        if (avail_kb < (long)(state_size / 1024) + STATE_MARGIN_KB) {
+            LOG_info("State %s not loaded: %zu bytes, ~%ld KiB of memory to spare\n", filename, state_size, avail_kb);
+            Notice_post(T(STR_MA_STATE_NOMEM_LOAD));
+            return;
+        }
+        state = calloc(1, state_size);
+        if (!state) {
+            LOG_error("Couldn't allocate memory for state\n");
+            return;
+        }
+        FILE* state_file = fopen(filename, "r");
+        if (!state_file) {
+            LOG_error("Error opening state file: %s (%s)\n", filename, strerror(errno));
+            goto error;
+        }
+        // some cores report the wrong serialize size initially for some games, eg. mgba: Wario Land 4
+        // so we allow a size mismatch as long as the actual size fits in the buffer we've allocated
+        state_read = fread(state, 1, state_size, state_file);
+        fclose(state_file);
+    }
+    void* data = state ? state : map;
+
+    // with achievements active, only a state saved with them active
+    if (!State_sealOk(filename, data, state_read)) {
+        LOG_info("State %s has no valid achievement seal: not loaded\n", filename);
+        RA_notice(T(STR_MA_STATE_UNSEALED));
         goto error;
     }
 
-    if (!core.unserialize(state, state_size)) {
+    if (!core.unserialize(data, state_size)) {
         LOG_error("Error restoring save state: %s (%s)\n", filename, strerror(errno));
         goto error;
     }
@@ -637,20 +1093,62 @@ static void State_read(void) { // from picoarch
 
 error:
     if (state) free(state);
-    if (state_file) fclose(state_file);
+    if (map!=MAP_FAILED) munmap(map, state_size);
 }
+
+/**
+ * @brief Saves the current state to the selected slot.
+ *
+ * The core serialises straight into the state file's .tmp, mapped (IO_mapState), and the IO thread puts it
+ * on the card and renames it over the slot. No copy of the state stays in RAM: its pages are page cache the
+ * kernel can write out and drop, which keeps a PSP state (~40 MB) from running the console out of memory.
+ * If the file can't be mapped it falls back to a buffer, which needs the whole state in RAM. Either way,
+ * without enough memory for it the save is skipped with a notice instead of risking the OOM killer.
+ */
 static void State_write(void) { // from picoarch
     size_t state_size = core.serialize_size();
     if (!state_size) return;
+    Disc_insertNow(); // the state gets the disc in the drive, not an empty drive
 
+    char filename[MAX_PATH];
+    State_getPath(filename);
+
+    // an earlier save of this slot may still be writing its .tmp
+    IO_flush();
+
+    long avail_kb = State_memoryKB();
+    if (avail_kb < (long)(state_size / 1024 / STATE_MAPPED_SHARE) + STATE_MARGIN_KB) {
+        LOG_info("State %s not saved: %zu bytes, ~%ld KiB of memory to spare\n", filename, state_size, avail_kb);
+        Notice_post(T(STR_MA_STATE_NOMEM_SAVE));
+        return;
+    }
+
+    int fd;
+    void* map = IO_mapState(filename, state_size, &fd);
+    if (map) {
+        // Serialising has to happen here, between frames; putting it on the card doesn't
+        if (!core.serialize(map, state_size)) {
+            LOG_error("Error creating save state: %s\n", filename);
+            IO_dropMapped(filename, map, state_size, fd);
+            return;
+        }
+        State_seal(filename, map, state_size);
+        IO_commitMapped(filename, map, state_size, fd);
+        return;
+    }
+
+    // no mapping (the card refused the file): the whole state goes through RAM, and half as much again
+    // while it is written out (dirty and writeback page cache: what OOM-killed GTA's save)
+    if (avail_kb < (long)(state_size / 1024 * 3 / 2) + STATE_MARGIN_KB) {
+        LOG_info("State %s not saved: %zu bytes, ~%ld KiB of memory to spare\n", filename, state_size, avail_kb);
+        Notice_post(T(STR_MA_STATE_NOMEM_SAVE));
+        return;
+    }
     void *state = calloc(1, state_size);
     if (!state) {
         LOG_error("Couldn't allocate memory for state\n");
         return;
     }
-
-    char filename[MAX_PATH];
-    State_getPath(filename);
 
     // Serialising has to happen here, between frames. Writing it out doesn't:
     // ~300ms for a PS state on this card, so the writer thread takes it and
@@ -660,6 +1158,7 @@ static void State_write(void) { // from picoarch
         free(state);
         return;
     }
+    State_seal(filename, state, state_size); // before the writer takes the buffer
     IO_writeFile(filename, state, state_size);
 }
 static void State_autosave(void) {
@@ -715,6 +1214,12 @@ static char* scaling_labels[] = {
     "Cropped",
     NULL
 };
+static char* position_labels[] = {
+    "Center",
+    "Top",
+    "Bottom",
+    NULL
+};
 static char* sharpness_labels[] = {
     "Crisp",
     "Soft",
@@ -748,6 +1253,8 @@ static char* max_ff_labels[] = {
 enum {
     FE_OPT_SCALING,
     FE_OPT_SHARPNESS,
+    FE_OPT_POSITION,
+    FE_OPT_OVERLAY,
     FE_OPT_TEARING,
     FE_OPT_SYNC,
     FE_OPT_OVERCLOCK,
@@ -1082,6 +1589,26 @@ static struct Config {
                 .values = sharpness_labels,
                 .labels = sharpness_labels,
             },
+            [FE_OPT_POSITION] = {
+                .key    = "minarch_screen_position",
+                .name    = "Screen Position",
+                .desc    = "Where the picture goes when it doesn't\nfill the screen's height: centered, or at\nthe top or bottom to clear an overlay.",
+                .default_value = POSITION_CENTER,
+                .value = POSITION_CENTER,
+                .count = POSITION_COUNT,
+                .values = position_labels,
+                .labels = position_labels,
+            },
+            [FE_OPT_OVERLAY] = {
+                .key    = "minarch_overlay",
+                .name    = "Overlay",
+                .desc    = "The system's decorative frame over the\ngame. Turn them all off in MinUI's\nQuick Menu, MinArch.",
+                .default_value = 1,
+                .value = 1,
+                .count = 2,
+                .values = onoff_labels,
+                .labels = onoff_labels,
+            },
             [FE_OPT_TEARING] = {
                 .key    = "minarch_prevent_tearing",
                 .name    = "Prevent Tearing",
@@ -1190,6 +1717,26 @@ static void setOverclock(int i) {
         case 2: PWR_setCPUSpeed(CPU_SPEED_PERFORMANCE); break;
     }
 }
+/**
+ * @brief Loads or frees the pak's overlay.png to match the switches.
+ *
+ * It is shown when the pak has one, the global switch (minui's Quick Menu) is on and this
+ * system's or game's FE_OPT_OVERLAY is on. Off frees its texture (a 640x480 RGBA bezel is
+ * 1.2 MB of GPU memory, plus its surface), so a game without it carries nothing; on loads it
+ * then, even from the menu.
+ */
+static void Overlay_apply(void) {
+    int want = overlay_exists && overlays_enabled && overlay_game;
+    if (want && !overlay_loaded) {
+        GFX_initGameOverlay(ovl_path);
+        overlay_loaded = 1;
+    }
+    else if (!want && overlay_loaded) {
+        GFX_quitGameOverlay();
+        overlay_loaded = 0;
+    }
+}
+
 static void Config_syncFrontend(char* key, int value) {
     int i = -1;
     if (exactMatch(key,config.frontend.options[FE_OPT_SCALING].key)) {
@@ -1202,6 +1749,16 @@ static void Config_syncFrontend(char* key, int value) {
         GFX_setSharpness(value);
         renderer.dst_p = 0;
         i = FE_OPT_SHARPNESS;
+    }
+    else if (exactMatch(key,config.frontend.options[FE_OPT_POSITION].key)) {
+        screen_position = value;
+        renderer.dst_p = 0; // selectScaler places the picture again
+        i = FE_OPT_POSITION;
+    }
+    else if (exactMatch(key,config.frontend.options[FE_OPT_OVERLAY].key)) {
+        overlay_game = value;
+        Overlay_apply();
+        i = FE_OPT_OVERLAY;
     }
     else if (exactMatch(key,config.frontend.options[FE_OPT_TEARING].key)) {
         prevent_tearing = value;
@@ -1922,6 +2479,14 @@ static int16_t input_state_callback(unsigned port, unsigned device, unsigned ind
 }
 ///////////////////////////////
 
+/**
+ * @brief Matches the controls list against the buttons the core declares (once per session).
+ *
+ * Renames the default mappings after the core's descriptors and marks the
+ * mappings whose libretro id the core doesn't declare as ignored.
+ * @param vars The core's RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS list, or NULL
+ *             when the core declared none (every mapping is then kept).
+ */
 static void Input_init(const struct retro_input_descriptor *vars) {
     static int input_initialized = 0;
     if (input_initialized) return;
@@ -1933,7 +2498,7 @@ static void Input_init(const struct retro_input_descriptor *vars) {
     puts("---------------------------------");
 
     const char* core_button_names[RETRO_BUTTON_COUNT] = {0};
-    int present[RETRO_BUTTON_COUNT];
+    int present[RETRO_BUTTON_COUNT] = {0}; // a button the core doesn't declare stays 0
     int core_mapped = 0;
     if (vars) {
         core_mapped = 1;
@@ -2489,6 +3054,22 @@ static char scaler_name[16]; // for the debug HUD
     static int fit = 0;
 #endif    
 
+/**
+ * @brief The y a picture dst_h tall goes at, by FE_OPT_POSITION.
+ *
+ * Only decided here, when the geometry or the option changes: the renderer draws with the
+ * resulting dst_y as it always did, so the position costs nothing per frame.
+ * @param dst_h The picture's height on screen.
+ * @return Centered (the default), at the top (0) or at the bottom of the screen.
+ */
+static int placeY(int dst_h) {
+    int room = DEVICE_HEIGHT - dst_h;
+    if (room <= 0) return room / 2; // taller than the screen: nothing to choose
+    if (screen_position==POSITION_TOP) return 0;
+    if (screen_position==POSITION_BOTTOM) return room;
+    return room / 2;
+}
+
 static void selectScaler(int src_w, int src_h, int src_p) {
     LOG_info("selectScaler\n");
     
@@ -2570,7 +3151,7 @@ static void selectScaler(int src_w, int src_h, int src_p) {
                 src_h -= src_y * 2;
             }
             else {
-                dst_y = oy;
+                dst_y = placeY(scaled_h);
                 // dst_h -= oy * 2;
             }
         }
@@ -2584,7 +3165,7 @@ static void selectScaler(int src_w, int src_h, int src_p) {
             dst_p = scaled_w * 2;
             
             dst_x = (DEVICE_WIDTH  - scaled_w) / 2; // should always be positive
-            dst_y = (DEVICE_HEIGHT - scaled_h) / 2; // should always be positive
+            dst_y = placeY(scaled_h); // should always be positive
         }
     }
     else if (scaling==SCALE_FULLSCREEN) {
@@ -2603,7 +3184,7 @@ static void selectScaler(int src_w, int src_h, int src_p) {
         dst_h = aspect_h * scale_f;
         dst_p = DEVICE_PITCH;
         dst_x = (DEVICE_WIDTH  - dst_w) / 2;
-        dst_y = (DEVICE_HEIGHT - dst_h) / 2;
+        dst_y = placeY(dst_h);
         scale = scale_f==1.0 ? 1 : -1;
     }
     else {
@@ -2626,7 +3207,7 @@ static void selectScaler(int src_w, int src_h, int src_p) {
             dst_p = scaled_w * 2;
 
             dst_x = (DEVICE_WIDTH  - scaled_w) / 2;
-            dst_y = (DEVICE_HEIGHT - scaled_h) / 2;
+            dst_y = placeY(scaled_h);
 
             LOG_debug("scaled: SCW(%i)/SCH(%i) dst_x (%i - %i)/2 = %i | dst_y (%i - %i)/2 = %i\n", scaled_w, scaled_h, DEVICE_WIDTH, scaled_w, dst_x, DEVICE_HEIGHT, scaled_h, dst_y);
     }
@@ -2785,10 +3366,18 @@ static void video_refresh_callback(const void *data, unsigned width, unsigned he
         const int ra_strip_h = ra_pill_h + SCALE1(PADDING);
 
         const char* ra_msg = RA_getMessage();
+        uint32_t ra_msg_id = RA_getMessageId();
+        int plain = 0; // a frontend notice (Notice_post): same pill, no trophy
+        if (!ra_msg && notice.frames>0) {
+            ra_msg = notice.text;
+            ra_msg_id = 0x80000000u | notice.id;
+            plain = 1;
+            notice.frames--;
+        }
 
         // only rasterize when the text actually changes, not every frame
-        if (ra_msg && RA_getMessageId()!=ra_toast_id) {
-            ra_toast_id = RA_getMessageId();
+        if (ra_msg && ra_msg_id!=ra_toast_id) {
+            ra_toast_id = ra_msg_id;
             ra_toast_w = 0;
             ra_rise = 0; // a new message slides in from off screen
 
@@ -2796,8 +3385,8 @@ static void video_refresh_callback(const void *data, unsigned width, unsigned he
             // clip it to what fits between the insets instead
             char ra_text[256];
             GFX_truncateText(font.tiny, ra_msg, ra_text,
-                             DEVICE_WIDTH - SCALE1(PADDING*2 + BUTTON_PADDING*2
-                                                   + RA_ICON_SIZE + RA_ICON_GAP), 0);
+                             DEVICE_WIDTH - SCALE1(PADDING*2 + BUTTON_PADDING*2)
+                                          - (plain ? 0 : SCALE1(RA_ICON_SIZE + RA_ICON_GAP)), 0);
             GFX_Text text = GFX_renderText(font.tiny, ra_text, COLOR_WHITE);
 
             if (text.tex) {
@@ -2805,7 +3394,7 @@ static void video_refresh_callback(const void *data, unsigned width, unsigned he
                 // itself is just the title or the tally. Insets match the title
                 // pill's, so the content clears the rounded caps.
                 int icon_x = SCALE1(BUTTON_PADDING);
-                int text_x = icon_x + SCALE1(RA_ICON_SIZE);
+                int text_x = plain ? icon_x : icon_x + SCALE1(RA_ICON_SIZE);
                 int pill_w = MIN(text_x + text.w + SCALE1(BUTTON_PADDING),
                                  DEVICE_WIDTH - SCALE1(PADDING*2));
 
@@ -2813,7 +3402,7 @@ static void video_refresh_callback(const void *data, unsigned width, unsigned he
                 SDL_Surface* pill = GFX_createSurface(pill_w, ra_pill_h);
                 if (pill) {
                     GFX_blitPill(ASSET_DARK_GRAY_PILL, pill, &(SDL_Rect){0, 0, pill_w, ra_pill_h});
-                    GFX_blitAsset(ASSET_TROPHY, NULL, pill, &(SDL_Rect){
+                    if (!plain) GFX_blitAsset(ASSET_TROPHY, NULL, pill, &(SDL_Rect){
                         icon_x, (ra_pill_h - SCALE1(RA_ICON_SIZE)) / 2
                     });
                     GFX_blitRenderedText(&text, NULL, pill, text_x, (ra_pill_h - text.h) / 2);
@@ -3136,10 +3725,14 @@ static void GameInfoExt_fill(const char* load_path) {
     game_info_ext_ready = 1;
 }
 
-// Returns 0 if the core refused the content. Everything downstream (the av
-// info, the save ram, the state buffer) reads state that only exists once the
-// game is loaded, so this has to be checked -- ignoring it turns a core that
-// cleanly said "no" into a crash much further along.
+/**
+ * @brief Loads the content into the core, reads its save (SRAM/RTC) and arms the crash save.
+ *
+ * Everything downstream (the av info, the save ram, the state buffer) reads state
+ * that only exists once the game is loaded, so the result has to be checked --
+ * ignoring it turns a core that cleanly said "no" into a crash much further along.
+ * @return 0 if the core refused the content, 1 otherwise.
+ */
 int Core_load(void) {
     LOG_info("Core_load\n");
     struct retro_game_info game_info;
@@ -3158,6 +3751,7 @@ int Core_load(void) {
     
     SRAM_read();
     RTC_read();
+    Crash_arm();
     
     // NOTE: must be called after core.load_game!
     struct retro_system_av_info av_info = {};
@@ -3188,6 +3782,9 @@ void Core_unload(void) {
     snd_open = 0;
     SND_quit();
 }
+/**
+ * @brief Writes the save (SRAM/RTC, flushed to the card), disarms the crash save and unloads the core.
+ */
 void Core_quit(void) {
     if (core.initialized) {
         // only if the content actually loaded: writing save ram the core never
@@ -3195,6 +3792,10 @@ void Core_quit(void) {
         if (core.loaded) {
             SRAM_write();
             RTC_write();
+            // the save is queued: on the card before the core unloads, since a
+            // core that crashes in retro_unload_game would take it down with it
+            Crash_disarm();
+            IO_flush();
             HW_quit(); // context_destroy comes before retro_unload_game, as in RetroArch
             core.unload_game();
             core.loaded = 0;
@@ -3253,6 +3854,7 @@ static struct {
     char txt_path[256];
     int disc;
     int total_discs;
+    int core_discs; // 1 = the discs are the core's own images (no .m3u, no disc_paths)
     int slot;
     int save_exists;
     int preview_exists;
@@ -3346,6 +3948,30 @@ void Menu_init(void) {
             fclose(file);
         }
     }
+    // no .m3u: the core may hold several discs in the one file (FDS sides)
+    else if (disk_control_ext.get_num_images && disk_control_ext.get_image_index &&
+             disk_control_ext.set_image_index && disk_control_ext.set_eject_state) {
+        unsigned count = disk_control_ext.get_num_images();
+        if (count > 1) {
+            menu.core_discs = 1;
+            menu.total_discs = count;
+            menu.disc = disk_control_ext.get_image_index();
+            LOG_info("Disc: the core holds %u images\n", count);
+        }
+    }
+}
+
+/**
+ * @brief Formats the disc row's text: the core's own label when it gives one ("Disc 1B"), else the number.
+ * @param out Output buffer. @param size Its size. @param disc 0-based disc index.
+ */
+static void Menu_discName(char* out, size_t size, int disc) {
+    char label[16] = "";
+    if (menu.core_discs && disk_control_ext.get_image_label &&
+        disk_control_ext.get_image_label(disc, label, sizeof(label)) && label[0])
+        snprintf(out, size, T(STR_MA_DISC_LABEL), label);
+    else
+        snprintf(out, size, T(STR_MA_DISC), disc+1);
 }
 void Menu_quit(void) {
 }
@@ -3983,11 +4609,13 @@ static MenuList options_menu = {
 
 static void Menu_localize(void) {
     #define TS(id) ((char*)T(id))
-    static char* onoff[3], *scaling[5], *sharpness[3], *tearing[4], *sync[3], *overclock[4], *max_ff[9];
+    static char* onoff[3], *scaling[5], *position[4], *sharpness[3], *tearing[4], *sync[3], *overclock[4], *max_ff[9];
     onoff[0] = TS(STR_QM_OFF); onoff[1] = TS(STR_QM_ON);
     scaling[SCALE_NATIVE] = TS(STR_MA_NATIVE); scaling[SCALE_ASPECT] = TS(STR_MA_ASPECT);
     scaling[SCALE_FULLSCREEN] = TS(STR_MA_FULLSCREEN); scaling[SCALE_CROPPED] = TS(STR_MA_CROPPED);
     sharpness[0] = TS(STR_MA_CRISP); sharpness[1] = TS(STR_MA_SOFT);
+    position[POSITION_CENTER] = TS(STR_MA_CENTER); position[POSITION_TOP] = TS(STR_MA_TOP);
+    position[POSITION_BOTTOM] = TS(STR_MA_BOTTOM);
     tearing[0] = TS(STR_QM_OFF); tearing[1] = TS(STR_MA_LENIENT); tearing[2] = TS(STR_MA_STRICT);
     sync[0] = TS(STR_MA_VIDEO); sync[1] = TS(STR_MA_AUDIO);
     overclock[0] = TS(STR_MA_POWERSAVE); overclock[1] = TS(STR_MA_NORMAL); overclock[2] = TS(STR_MA_PERFORMANCE);
@@ -3997,6 +4625,8 @@ static void Menu_localize(void) {
     static const struct { int opt; int name; int desc; char** labels; } fe[] = {
         {FE_OPT_SCALING,   STR_MA_OPT_SCALING,   STR_MA_DESC_SCALING,   scaling},
         {FE_OPT_SHARPNESS, STR_MA_OPT_SHARPNESS, STR_MA_DESC_SHARPNESS, sharpness},
+        {FE_OPT_POSITION,  STR_MA_OPT_POSITION,  STR_MA_DESC_POSITION,  position},
+        {FE_OPT_OVERLAY,   STR_MA_OPT_OVERLAY,   STR_MA_DESC_OVERLAY,   onoff},
         {FE_OPT_TEARING,   STR_MA_OPT_TEARING,   STR_MA_DESC_TEARING,   tearing},
         {FE_OPT_SYNC,      STR_MA_OPT_SYNC,      STR_MA_DESC_SYNC,      sync},
         {FE_OPT_OVERCLOCK, STR_MA_OPT_CPU,       STR_MA_DESC_CPU,       overclock},
@@ -4890,8 +5520,8 @@ static void Menu_saveState(void) {
     // LOG_info("Menu_saveState\n");
 
     Menu_updateState();
-    
-    if (menu.total_discs) {
+
+    if (menu.total_discs && !menu.core_discs) { // a core's own disc is in its state already
         char* disc_path = menu.disc_paths[menu.disc];
         putFile(menu.txt_path, disc_path + strlen(menu.base_path));
     }
@@ -4935,7 +5565,7 @@ static void Menu_loadState(void) {
 
     Menu_updateState();
     
-    if (menu.save_exists && menu.total_discs) {
+    if (menu.save_exists && menu.total_discs && !menu.core_discs) {
         char slot_disc_name[256];
         getFile(menu.txt_path, slot_disc_name, 256);
         
@@ -5197,8 +5827,13 @@ static void Menu_loop(void) {
     int rom_disc = -1;
     char disc_name[32];
     if (menu.total_discs) {
+        // a state or the core's own buttons may have changed the core's disc
+        if (menu.core_discs) {
+            int index = disk_control_ext.get_image_index();
+            if (index >= 0 && index < menu.total_discs) menu.disc = index;
+        }
         rom_disc = menu.disc;
-        snprintf(disc_name, sizeof(disc_name), T(STR_MA_DISC), menu.disc+1);
+        Menu_discName(disc_name, sizeof(disc_name), menu.disc);
     }
         
     Menu_buildRows();
@@ -5246,7 +5881,7 @@ static void Menu_loop(void) {
                 menu.disc -= 1;
                 if (menu.disc<0) menu.disc += menu.total_discs;
                 dirty = 1;
-                snprintf(disc_name, sizeof(disc_name), T(STR_MA_DISC), menu.disc+1);
+                Menu_discName(disc_name, sizeof(disc_name), menu.disc);
             }
         }
         else if (PAD_justPressed(BTN_RIGHT)) {
@@ -5254,7 +5889,7 @@ static void Menu_loop(void) {
                 menu.disc += 1;
                 if (menu.disc==menu.total_discs) menu.disc -= menu.total_discs;
                 dirty = 1;
-                snprintf(disc_name, sizeof(disc_name), T(STR_MA_DISC), menu.disc+1);
+                Menu_discName(disc_name, sizeof(disc_name), menu.disc);
             }
         }
 
@@ -5270,8 +5905,11 @@ static void Menu_loop(void) {
                 case ITEM_CONT:
                 if (menu.total_discs && rom_disc!=menu.disc) {
                         status = STATUS_DISC;
-                        char* disc_path = menu.disc_paths[menu.disc];
-                        Game_changeDisc(disc_path);
+                        if (menu.core_discs) Disc_swapCore(menu.disc);
+                        else {
+                            char* disc_path = menu.disc_paths[menu.disc];
+                            Game_changeDisc(disc_path);
+                        }
                     }
                     else {
                         status = STATUS_CONT;
@@ -5293,9 +5931,10 @@ static void Menu_loop(void) {
                 case ITEM_OPTS: {
                     {
                         int old_scaling = screen_scaling;
+                        int old_position = screen_position;
                         Menu_options(&options_menu);
                         Menu_buildRows(); // achievements may have been switched off: Save / Load is back
-                        if (screen_scaling!=old_scaling) {
+                        if (screen_scaling!=old_scaling || screen_position!=old_position) {
                             selectScaler(renderer.true_w,renderer.true_h,renderer.src_p);
 
                             // the still sits where the game will now
@@ -5561,8 +6200,14 @@ bool exists_core_overlay(char* fullpath) {
     return true;
 }
 
+/**
+ * @brief minarch entry point: minarch.elf [--32bits] [--gl] [--gl565] <core> <rom>.
+ * @param argc Argument count. @param argv Arguments.
+ * @return EXIT_SUCCESS on a normal quit.
+ */
 int main(int argc , char* argv[]) {
     LOG_info("MinArch - MiaUI\n");
+    Crash_install();
 
     setOverclock(overclock); // default to normal
     // force a stack overflow to ensure asan is linked and actually working
@@ -5572,7 +6217,6 @@ int main(int argc , char* argv[]) {
     char core_path[MAX_PATH];
     char rom_path[MAX_PATH]; 
     char tag_name[MAX_PATH];
-    char ovlpath[MAX_PATH];
 
     // minarch.elf [--32bits] [--gl] [--gl565] <core> <rom>, the options anywhere.
     // --gl565 is --gl with an RGB565 FBO: half the colour bandwidth, for cores whose output is opaque
@@ -5598,6 +6242,7 @@ int main(int argc , char* argv[]) {
 
     PLAT_setVideoFlags(video_mode); // before GFX_init: it picks the window's config
     screen = GFX_init(MODE_MENU);
+    Crash_noteFrontend(); // SDL is up: its handlers chain to the crash save
     DEVICE_WIDTH = screen->w; // yea or nay?
     DEVICE_HEIGHT = screen->h; // yea or nay?
     LOG_info("DEVICE_SIZE: %ix%i (%i)\n", DEVICE_WIDTH,DEVICE_HEIGHT,DEVICE_PITCH);
@@ -5607,9 +6252,8 @@ int main(int argc , char* argv[]) {
     if (!HAS_POWER_BUTTON) PWR_disableSleep();
     
     // Overrides_init();
-    if (exists_core_overlay(ovlpath)) {
-        GFX_initGameOverlay((const char*) ovlpath);
-    }
+    // only looked for here: it is loaded once the options say it is wanted (Overlay_apply)
+    overlay_exists = exists_core_overlay(ovl_path);
 
     if (!Core_open(core_path, tag_name)) goto finish;
     Game_open(rom_path);
@@ -5623,6 +6267,7 @@ int main(int argc , char* argv[]) {
     achievements_enabled = GetRAEnabled();
     achievement_sound = GetRASound();
     achievement_notify = GetRANotify();
+    overlays_enabled = GetOverlays();
 
     // restore options
     Config_load();
@@ -5634,6 +6279,9 @@ int main(int argc , char* argv[]) {
     // or parse the set at all. With the global switch off, this game's own
     // has nothing to do, so it isn't offered.
     if (!achievements_enabled) config.frontend.options[FE_OPT_ACHIEVEMENTS].lock = 1;
+    // likewise the overlay's: no switch to offer without an overlay, or with all of them off
+    if (!overlay_exists || !overlays_enabled) config.frontend.options[FE_OPT_OVERLAY].lock = 1;
+    Overlay_apply(); // before the core: it starts drawing with the overlay already there
     if (achievements_enabled && achievements_game) RA_loadForGame();
     setOverclock(overclock);
     GFX_setVsync(prevent_tearing);
@@ -5678,6 +6326,7 @@ int main(int argc , char* argv[]) {
         PROF_BEGIN(PROF_CORE_RUN);
         PROF_CORE_CALL(Core_run);
         PROF_END(PROF_CORE_RUN);
+        if (disc_insert_frames) Disc_tick();
 
         PROF_BEGIN(PROF_RA);
         RA_doFrame();
