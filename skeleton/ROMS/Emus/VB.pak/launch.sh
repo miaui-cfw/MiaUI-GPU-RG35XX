@@ -10,4 +10,4 @@ mkdir -p "$BIOS_PATH/$EMU_TAG"
 mkdir -p "$SAVES_PATH/$EMU_TAG"
 HOME="$USERDATA_PATH"
 cd "$HOME"
-minarch.elf "$CORES_PATH/${EMU_EXE}_libretro.so" "$ROM"
+minarch.elf --32bits "$CORES_PATH/${EMU_EXE}_libretro.so" "$ROM" # the core only outputs XRGB8888

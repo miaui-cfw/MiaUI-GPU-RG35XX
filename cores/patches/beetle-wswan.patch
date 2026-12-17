@@ -1,0 +1,38 @@
+diff --git a/Makefile b/Makefile
+index 878e147..40d9e22 100644
+--- a/Makefile
++++ b/Makefile
+@@ -98,6 +98,23 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	LDFLAGS += -marm -mcpu=cortex-a35 -mfpu=neon-fp-armv8 -mfloat-abi=hard -Ofast -flto -fuse-linker-plugin
+ #######################################
+ 
++# Anbernic RG35XX (Cortex-A9, NEON, hard float)
++else ifeq ($(platform), rg35xx)
++   TARGET := $(TARGET_NAME)_libretro.so
++   CROSS_COMPILE ?= /opt/rg35xx/bin/arm-buildroot-linux-gnueabihf-
++   CC = $(CROSS_COMPILE)gcc
++   CXX = $(CROSS_COMPILE)g++
++   AR = $(CROSS_COMPILE)ar
++   fpic := -fPIC
++   OPT_LEVEL := -O3
++   RG35XX_STRIP ?= -s
++   RG35XX_ARCH := -marm -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard
++   # no -ffast-math / -Ofast: keep emulation timing bit-exact
++   RG35XX_OPT := -flto -fomit-frame-pointer -fno-stack-protector -fno-ident -ffunction-sections -fdata-sections
++   FLAGS += $(RG35XX_ARCH) $(RG35XX_OPT)
++   SHARED := -shared -Wl,--no-undefined -Wl,--version-script=link.T
++   LDFLAGS += $(RG35XX_ARCH) $(OPT_LEVEL) $(RG35XX_OPT) -Wl,--gc-sections -Wl,-O1 $(RG35XX_STRIP)
++
+ # OS X
+ else ifeq ($(platform), osx)
+    TARGET := $(TARGET_NAME)_libretro.dylib
+@@ -566,7 +583,8 @@ all: $(TARGET)
+ ifeq ($(DEBUG),1)
+    FLAGS += -O0 -g
+ else
+-   FLAGS += -O2 -DNDEBUG $(EXTRA_GCC_FLAGS)
++   OPT_LEVEL ?= -O2
++   FLAGS += $(OPT_LEVEL) -DNDEBUG $(EXTRA_GCC_FLAGS)
+ endif
+ 
+ ifneq (,$(findstring msvc,$(platform)))

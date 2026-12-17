@@ -1,0 +1,62 @@
+--- a/src/gb/video.c
++++ b/src/gb/video.c
+@@ -39,6 +39,7 @@
+ static void _endMode3(struct mTiming* timing, void* context, uint32_t cyclesLate);
+ static void _updateFrameCount(struct mTiming* timing, void* context, uint32_t cyclesLate);
+ 
++#ifndef __LIBRETRO__ // MiaUI: the libretro core starts with no SGB border
+ static const uint16_t _defaultBorderPalette[16] = {
+ 	0x0000,
+ 	0x7FDE,
+@@ -278,6 +279,7 @@
+ 	0xF0, 0xFF, 0xF0, 0xFF, 0xF0, 0x7F, 0xF0, 0x7F, 0xF0, 0x7F, 0xF0, 0x7F, 0xF0, 0x7F, 0xF0, 0x7F,
+ 	0xFF, 0x00, 0xFF, 0x00, 0x7F, 0x00, 0x7F, 0x00, 0x7F, 0x00, 0x7F, 0x00, 0x7F, 0x00, 0x7F, 0x00,
+ };
++#endif
+ 
+ void GBVideoInit(struct GBVideo* video) {
+ 	video->renderer = NULL;
+@@ -331,18 +333,43 @@
+ 		} else {
+ 			video->renderer->sgbCharRam = anonymousMemoryMap(SGB_SIZE_CHAR_RAM);
+ 		}
++#ifndef __LIBRETRO__
+ 		memcpy(video->renderer->sgbCharRam, _defaultBorderChardata, sizeof(_defaultBorderChardata));
++#endif
+ 
+ 		if (video->renderer->sgbMapRam) {
+ 			memset(video->renderer->sgbMapRam, 0, SGB_SIZE_MAP_RAM);
+ 		} else {
+ 			video->renderer->sgbMapRam = anonymousMemoryMap(SGB_SIZE_MAP_RAM);
+ 		}
++#ifndef __LIBRETRO__
+ 		memcpy(video->renderer->sgbMapRam, _defaultBorderTilemap, sizeof(_defaultBorderTilemap));
+ 		int i;
+ 		for (i = 0; i < 16; ++i) {
+ 			STORE_16LE(_defaultBorderPalette[i], 0x800 + i * 2, video->renderer->sgbMapRam);
+ 		}
++#else
++		// MiaUI: no built-in border, just black until the game sends its own
++		// with PCT_TRN. Colour 0 of a border tile is transparent (it shows the
++		// game's backdrop, white in most games), so the frame uses tile 1,
++		// solid colour 1, which the zeroed border palette makes black. The 20x18 tile
++		// hole for the Game Boy screen keeps the empty tile 0.
++		int row;
++		for (row = 0; row < 8; ++row) {
++			video->renderer->sgbCharRam[32 + row * 2] = 0xFF; // tile 1, bit plane 0
++		}
++		int tx, ty;
++		for (ty = 0; ty < 28; ++ty) {
++			for (tx = 0; tx < 32; ++tx) {
++				if (tx >= 6 && tx < 26 && ty >= 5 && ty < 23) {
++					continue;
++				}
++				// tile 1 in border palette 4 (bits 10-12), the first one the
++				// SGB gives the border; 0-3 are the game screen's palettes
++				STORE_16LE(0x1001, (ty * 32 + tx) * 2, video->renderer->sgbMapRam);
++			}
++		}
++#endif
+ 
+ 		if (video->renderer->sgbPalRam) {
+ 			memset(video->renderer->sgbPalRam, 0, SGB_SIZE_PAL_RAM);

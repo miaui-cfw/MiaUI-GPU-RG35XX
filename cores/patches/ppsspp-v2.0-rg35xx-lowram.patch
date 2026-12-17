@@ -1,0 +1,1317 @@
+diff --git a/Common/GPU/OpenGL/GLCommon.h b/Common/GPU/OpenGL/GLCommon.h
+index aa393f9..c761c06 100644
+--- a/Common/GPU/OpenGL/GLCommon.h
++++ b/Common/GPU/OpenGL/GLCommon.h
+@@ -33,6 +33,15 @@
+ 
+ #ifdef USING_GLES2
+ 
++// RG35XX: the SGX gl2ext.h predates EXT_clip_cull_distance.
++#ifndef GL_MAX_CLIP_DISTANCES_EXT
++#define GL_MAX_CLIP_DISTANCES_EXT 0x0D32
++#endif
++
++#ifndef GL_MAX_CULL_DISTANCES_EXT
++#define GL_MAX_CULL_DISTANCES_EXT 0x82F9
++#endif
++
+ #ifndef GL_MIN_EXT
+ #define GL_MIN_EXT 0x8007
+ #endif
+diff --git a/Common/GPU/OpenGL/GLQueueRunner.cpp b/Common/GPU/OpenGL/GLQueueRunner.cpp
+index 5b2b97c..76ea1d5 100644
+--- a/Common/GPU/OpenGL/GLQueueRunner.cpp
++++ b/Common/GPU/OpenGL/GLQueueRunner.cpp
+@@ -13,6 +13,7 @@
+ #include "Common/Data/Convert/SmallDataConvert.h"
+ 
+ #include "GLQueueRunner.h"
++#include "GLTrace.h"
+ #include "GLRenderManager.h"
+ #include "DataFormatGL.h"
+ 
+@@ -176,10 +177,23 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun)
+ 
+ 	for (size_t i = 0; i < steps.size(); i++) {
+ 		const GLRInitStep &step = steps[i];
++#ifdef RG35XX_GLTRACE
++		uint64_t gltBytes = 0;
++		if (step.stepType == GLRInitStepType::TEXTURE_IMAGE)
++			gltBytes = (uint64_t)step.texture_image.width * step.texture_image.height * step.texture_image.depth * Draw::DataFormatSizeInBytes(step.texture_image.format);
++		else if (step.stepType == GLRInitStepType::TEXTURE_SUBIMAGE)
++			gltBytes = (uint64_t)step.texture_subimage.width * step.texture_subimage.height * Draw::DataFormatSizeInBytes(step.texture_subimage.format);
++		else if (step.stepType == GLRInitStepType::BUFFER_SUBDATA)
++			gltBytes = step.buffer_subdata.size;
++		else if (step.stepType == GLRInitStepType::CREATE_BUFFER)
++			gltBytes = step.create_buffer.size;
++		GLT_BEGIN(GLTrace::Z_I_FIRST + (int)step.stepType);
++#endif
+ 		switch (step.stepType) {
+ 		case GLRInitStepType::CREATE_TEXTURE:
+ 		{
+ 			GLRTexture *tex = step.create_texture.texture;
++			GLT_NEWTEX(tex);
+ 			glGenTextures(1, &tex->texture);
+ 			glBindTexture(tex->target, tex->texture);
+ 			boundTexture = tex->texture;
+@@ -385,6 +399,7 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun)
+ 					glCompressedTexImage2D(tex->target, step.texture_image.level, internalFormat,
+ 						step.texture_image.width, step.texture_image.height, 0, dataSize, step.texture_image.data);
+ 				} else {
++					GLT_TEXIMAGE(step.texture_image.width, step.texture_image.height, step.texture_image.format);
+ 					glTexImage2D(tex->target,
+ 						step.texture_image.level, internalFormat,
+ 						step.texture_image.width, step.texture_image.height, 0,
+@@ -465,6 +480,7 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun)
+ 			_assert_msg_(false, "Bad GLRInitStepType: %d", (int)step.stepType);
+ 			break;
+ 		}
++		GLT_END_BYTES(GLTrace::Z_I_FIRST + (int)step.stepType, gltBytes);
+ 	}
+ 	CHECK_GL_ERROR_IF_DEBUG();
+ 
+@@ -724,6 +740,7 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
+ 			glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, (GLuint)i + 10000, -1, step.tag);
+ #endif
+ 
++		GLT_BEGIN(GLTrace::Z_S_FIRST + (int)step.stepType);
+ 		switch (step.stepType) {
+ 		case GLRStepType::RENDER:
+ 			renderCount++;
+@@ -757,6 +774,7 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
+ 			Crash();
+ 			break;
+ 		}
++		GLT_END(GLTrace::Z_S_FIRST + (int)step.stepType);
+ 
+ #if !defined(USING_GLES2)
+ 		if (useDebugGroups_)
+@@ -823,7 +841,9 @@ static void EnableDisableVertexArrays(uint32_t prevAttr, uint32_t newAttr) {
+ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last, GLQueueProfileContext &profile) {
+ 	CHECK_GL_ERROR_IF_DEBUG();
+ 
++	GLT_BEGIN(GLTrace::Z_P_BINDFB);
+ 	PerformBindFramebufferAsRenderTarget(step);
++	GLT_END(GLTrace::Z_P_BINDFB);
+ 
+ 	if (first) {
+ 		glDisable(GL_DEPTH_TEST);
+@@ -881,6 +901,9 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
+ 	GLenum frontFace = (GLenum)-1;
+ 	GLenum cullFace = (GLenum)-1;
+ 	GLRTexture *curTex[MAX_GL_TEXTURE_SLOTS]{};
++#ifdef RG35XX_GLTRACE
++	const GLRTexture *gltFbTex0 = nullptr;  // slot 0 framebuffer texture, for the draw classes
++#endif
+ 
+ 	GLRViewport viewport = {
+ 		-1000000000.0f,
+@@ -906,6 +929,7 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
+ 			}
+ 		}
+ #endif
++		GLT_BEGIN(GLTrace::Z_CMD_FIRST + (int)c.cmd);
+ 		switch (c.cmd) {
+ 		case GLRRenderCommand::DEPTH:
+ 			if (c.depth.enabled) {
+@@ -1184,6 +1208,10 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
+ 				glActiveTexture(GL_TEXTURE0 + slot);
+ 				activeSlot = slot;
+ 			}
++#ifdef RG35XX_GLTRACE
++			if (slot == 0)
++				gltFbTex0 = &c.bind_fb_texture.framebuffer->color_texture;
++#endif
+ 			if (c.bind_fb_texture.aspect == GL_COLOR_BUFFER_BIT) {
+ 				if (curTex[slot] != &c.bind_fb_texture.framebuffer->color_texture) {
+ 					glBindTexture(GL_TEXTURE_2D, c.bind_fb_texture.framebuffer->color_texture.texture);
+@@ -1235,6 +1263,11 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
+ 		}
+ 		case GLRRenderCommand::DRAW:
+ 		{
++			GLT_DRAW();
++#ifdef RG35XX_GLTRACE
++			const int gltKind = !curTex[0] ? 0 : curTex[0] == gltFbTex0 ? 1 : GLTrace::IsNewTex(curTex[0]) ? 2 : 3;
++			GLT_BEGIN(GLTrace::Z_D_FIRST + gltKind);
++#endif
+ 			GLRInputLayout *layout = c.draw.inputLayout;
+ 			if (attrMask != layout->semanticsMask_) {
+ 				EnableDisableVertexArrays(attrMask, layout->semanticsMask_);
+@@ -1283,6 +1316,7 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
+ 			} else {
+ 				glDrawArrays(c.draw.mode, c.draw.first, c.draw.count);
+ 			}
++			GLT_END(GLTrace::Z_D_FIRST + gltKind);
+ 			CHECK_GL_ERROR_IF_DEBUG();
+ 			break;
+ 		}
+@@ -1378,7 +1412,9 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
+ 			GLuint internalFormat, format, type;
+ 			int alignment;
+ 			Thin3DFormatToGLFormatAndType(c.texture_subimage.format, internalFormat, format, type, alignment);
++			GLT_BEGIN(GLTrace::Z_C_TEXSUB);
+ 			glTexSubImage2D(tex->target, c.texture_subimage.level, c.texture_subimage.x, c.texture_subimage.y, c.texture_subimage.width, c.texture_subimage.height, format, type, c.texture_subimage.data);
++			GLT_END_BYTES(GLTrace::Z_C_TEXSUB, (uint64_t)c.texture_subimage.width * c.texture_subimage.height * Draw::DataFormatSizeInBytes(c.texture_subimage.format));
+ 			if (c.texture_subimage.allocType == GLRAllocType::ALIGNED) {
+ 				FreeAlignedMemory(c.texture_subimage.data);
+ 			} else if (c.texture_subimage.allocType == GLRAllocType::NEW) {
+@@ -1430,6 +1466,7 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
+ 			_assert_msg_(false, "Bad GLRRenderCommand: %d", (int)c.cmd);
+ 			break;
+ 		}
++		GLT_END(GLTrace::Z_CMD_FIRST + (int)c.cmd);
+ 	}
+ 
+ 	for (int i = 0; i < 7; i++) {
+diff --git a/Common/GPU/OpenGL/GLRenderManager.cpp b/Common/GPU/OpenGL/GLRenderManager.cpp
+index 3d47921..304ba19 100644
+--- a/Common/GPU/OpenGL/GLRenderManager.cpp
++++ b/Common/GPU/OpenGL/GLRenderManager.cpp
+@@ -1,5 +1,6 @@
+ #include "ppsspp_config.h"
+ #include "GLRenderManager.h"
++#include "GLTrace.h"
+ #include "Common/GPU/OpenGL/GLFeatures.h"
+ #include "Common/GPU/thin3d.h"
+ #include "Common/Thread/ThreadUtil.h"
+@@ -145,10 +146,12 @@ bool GLRenderManager::ThreadFrame() {
+ 		// Pop a task off the queue and execute it. Exiting this loop is done with a special EXIT task,
+ 		// to keep things uniform.
+ 		{
++			GLT_BEGIN(GLTrace::Z_WAIT);
+ 			std::unique_lock<std::mutex> lock(pushMutex_);
+ 			pushCondVar_.wait(lock, [this] { return !renderThreadQueue_.empty(); });
+ 			task = renderThreadQueue_.front();
+ 			renderThreadQueue_.pop();
++			GLT_END(GLTrace::Z_WAIT);
+ 		}
+ 
+ 		if (task->runType == GLRRunType::EXIT) {
+@@ -431,9 +434,12 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
+ 			// This is the swapchain framebuffer flip.
+ 			if (swapFunction_) {
+ 				VLOG("  PULL: SwapFunction()");
++				GLT_BEGIN(GLTrace::Z_SWAP);
+ 				swapFunction_();
++				GLT_END(GLTrace::Z_SWAP);
+ 			}
+ 			swapRequest = true;
++			GLT_PRESENT();
+ 		} else {
+ 			frameData.skipSwap = false;
+ 		}
+@@ -453,27 +459,35 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
+ 	if (!frameData.hasBegun) {
+ 		frameData.hasBegun = true;
+ 
++		GLT_BEGIN(GLTrace::Z_DELETE);
+ 		frameData.deleter_prev.Perform(this);
++		GLT_END(GLTrace::Z_DELETE);
+ 		frameData.deleter_prev.Take(frameData.deleter);
+ 	}
+ 
+ 	// queueRunner_.LogSteps(stepsOnThread);
++	GLT_BEGIN(GLTrace::Z_INIT);
+ 	queueRunner_.RunInitSteps(task.initSteps, false);
++	GLT_END(GLTrace::Z_INIT);
+ 
+ 	// Run this after RunInitSteps so any fresh GLRBuffers for the pushbuffers can get created.
+ 	{
+ 		std::lock_guard<std::mutex> lock(pushBuffersMutex_);
++		GLT_BEGIN(GLTrace::Z_FLUSH);
+ 		for (auto iter : frameData.activePushBuffers) {
+ 			iter->Flush();
+ 			iter->UnmapDevice();
+ 		}
++		GLT_END(GLTrace::Z_FLUSH);
+ 	}
+ 
+ 	if (frameData.profile.enabled) {
+ 		frameData.profile.cpuStartTime = time_now_d();
+ 	}
+ 
++	GLT_BEGIN(GLTrace::Z_STEPS);
+ 	queueRunner_.RunSteps(task.steps, frameData, false);
++	GLT_END(GLTrace::Z_STEPS);
+ 
+ 	if (frameData.profile.enabled) {
+ 		frameData.profile.cpuEndTime = time_now_d();
+@@ -538,3 +552,190 @@ void GLRenderManager::FlushSync() {
+ 		syncDone_ = false;
+ 	}
+ }
++
++#ifdef RG35XX_GLTRACE
++// RG35XX diagnosis only (see GLTrace.h): zone accumulators for the render thread.
++#include <dlfcn.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <cstdio>
++#include <cstdlib>
++
++namespace GLTrace {
++
++/** @brief Counters exported by gltrace_shim.so: mmap, munmap, ioctl, sleeps (count and ns). */
++struct ShimCounters { uint64_t n[4]; uint64_t ns[4]; };
++
++/** @brief One zone: totals of the current window plus the snapshot taken at Begin. */
++struct Acc { uint64_t calls, ns, bytes, sn[4], sns[4], t0, b0n[4], b0ns[4]; };
++
++static ShimCounters *shim;
++static bool inited;
++static Acc acc[Z_COUNT];
++static uint64_t draws, frames, winStart, cpuStart, shimStart[8];
++static FILE *logFile;
++static int *shimTid;  // the shim counts only this thread: set from Present(), the render thread
++
++static const char *const names[Z_COUNT] = {
++	"wait", "swap", "delete", "init", "pushflush", "steps",
++	"i.create_tex", "i.create_shader", "i.create_prog", "i.create_buf", "i.create_layout",
++	"i.create_fb", "i.tex_image", "i.tex_subimage", "i.tex_finalize", "i.buf_subdata",
++	"s.render", "s.copy", "s.blit", "s.readback", "s.readback_img", "s.skip",
++	"c.tex_subimage", "p.bindfb",
++	"r.depth", "r.stencil", "r.blend", "r.blendcolor", "r.logicop", "r.uniform4i", "r.uniform4ui",
++	"r.uniform4f", "r.uniformmatrix", "r.texsampler", "r.texlod", "r.viewport", "r.scissor", "r.raster",
++	"r.clear", "r.invalidate", "r.bindprogram", "r.bindtexture", "r.bind_fb_tex", "r.bind_vbuf",
++	"r.genmips", "r.draw", "r.tex_subimage",
++	"d.notex", "d.fbtex", "d.newtex", "d.oldtex",
++	"E.dlqueue", "E.flush", "E.flush_hw", "E.flush_sw", "E.decode", "E.cpuclip", "E.applytex", "E.swtransform",
++	"E.prim", "E.cpucull", "E.bbox", "E.runloop", "E.culled",
++	"E.sw_through", "E.sw_rectline", "E.sw_flatz", "E.sw_clipz", "E.sw_other",
++	"B.scc_gpuz", "B.scc_nodepthclip", "B.scc_flatshade", "B.scc_texgen", "B.scc_planes", "B.scc_other", "B.cpucull",
++};
++
++/** @brief Emu-thread texture builds by kind/format/size (racy counters, diagnosis only). */
++struct EmuTexRow { int kind, fmt, clut, w, h; uint32_t addr; volatile uint64_t n; };
++static EmuTexRow emuTex[24];
++
++void EmuTex(int kind, int fmt, int clutFmt, int w, int h, uint32_t addr) {
++	addr &= 0xFF000000;  // region only: 0x04 VRAM, 0x08/0x09 RAM
++	for (int i = 0; i < 24; i++) {
++		EmuTexRow &r = emuTex[i];
++		if (r.n && (r.kind != kind || r.fmt != fmt || r.clut != clutFmt || r.w != w || r.h != h || r.addr != addr))
++			continue;
++		r.kind = kind; r.fmt = fmt; r.clut = clutFmt; r.w = w; r.h = h; r.addr = addr; r.n++;
++		return;
++	}
++}
++
++static const void *newTex[16];
++static int newTexPos;
++
++void NoteNewTex(const void *tex) {
++	newTex[newTexPos++ & 15] = tex;
++}
++
++bool IsNewTex(const void *tex) {
++	for (int i = 0; i < 16; i++)
++		if (newTex[i] == tex)
++			return true;
++	return false;
++}
++
++/** @brief glTexImage2D sizes seen in the window: w, h, format, count. */
++struct TexSize { int w, h, fmt; uint64_t n; };
++static TexSize texSizes[16];
++
++void TexImage(int w, int h, int fmt) {
++	for (int i = 0; i < 16; i++) {
++		TexSize &t = texSizes[i];
++		if (t.n && (t.w != w || t.h != h || t.fmt != fmt))
++			continue;
++		t.w = w; t.h = h; t.fmt = fmt; t.n++;
++		return;
++	}
++}
++
++/** @brief Clock in ns. */
++static uint64_t Now(clockid_t c = CLOCK_MONOTONIC) {
++	timespec ts;
++	clock_gettime(c, &ts);
++	return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++/** @brief First use on the render thread: finds the shim, tells it our tid, opens the log. */
++static void Init() {
++	inited = true;
++	shim = (ShimCounters *)dlsym(RTLD_DEFAULT, "gltrace_counters");
++	shimTid = (int *)dlsym(RTLD_DEFAULT, "gltrace_tid");
++	const char *path = getenv("GLTRACE_LOG");
++	logFile = fopen(path ? path : "/userdata/ppsspp-trace/gltrace.log", "a");
++	if (logFile)
++		fprintf(logFile, "gltrace start shim=%s\n", shim ? "yes" : "no");
++	winStart = Now();
++	cpuStart = Now(CLOCK_THREAD_CPUTIME_ID);
++	if (shim)
++		for (int i = 0; i < 4; i++) { shimStart[i] = shim->n[i]; shimStart[4 + i] = shim->ns[i]; }
++}
++
++void Begin(int z) {
++	if (!inited)
++		Init();
++	Acc &a = acc[z];
++	if (shim)
++		for (int i = 0; i < 4; i++) { a.b0n[i] = shim->n[i]; a.b0ns[i] = shim->ns[i]; }
++	a.t0 = Now();
++}
++
++void End(int z, uint64_t bytes) {
++	Acc &a = acc[z];
++	a.ns += Now() - a.t0;
++	a.calls++;
++	a.bytes += bytes;
++	if (shim)
++		for (int i = 0; i < 4; i++) { a.sn[i] += shim->n[i] - a.b0n[i]; a.sns[i] += shim->ns[i] - a.b0ns[i]; }
++}
++
++void Draw() {
++	draws++;
++}
++
++void Present() {
++	if (!inited)
++		Init();
++	if (shimTid && !*shimTid)
++		*shimTid = (int)syscall(SYS_gettid);
++	frames++;
++	uint64_t t = Now();
++	if (t - winStart < 5000000000ull)
++		return;
++	if (logFile) {
++		double secs = (t - winStart) / 1e9;
++		double f = frames ? (double)frames : 1.0;
++		uint64_t cpu = Now(CLOCK_THREAD_CPUTIME_ID);
++		fprintf(logFile, "=== %.1f s, %llu frames (%.1f fps), render thread cpu %.1f%%, draws/frame %.1f\n",
++			secs, (unsigned long long)frames, frames / secs, 100.0 * (cpu - cpuStart) / (t - winStart), draws / f);
++		if (shim) {
++			fprintf(logFile, "thread totals/frame: mmap %.2f (%.3f ms) munmap %.2f (%.3f ms) ioctl %.1f (%.3f ms) sleep %.2f (%.3f ms)\n",
++				(shim->n[0] - shimStart[0]) / f, (shim->ns[0] - shimStart[4]) / f / 1e6,
++				(shim->n[1] - shimStart[1]) / f, (shim->ns[1] - shimStart[5]) / f / 1e6,
++				(shim->n[2] - shimStart[2]) / f, (shim->ns[2] - shimStart[6]) / f / 1e6,
++				(shim->n[3] - shimStart[3]) / f, (shim->ns[3] - shimStart[7]) / f / 1e6);
++			for (int i = 0; i < 4; i++) { shimStart[i] = shim->n[i]; shimStart[4 + i] = shim->ns[i]; }
++		}
++		fprintf(logFile, "%-16s %8s %8s %8s | %6s %7s | %6s %7s | %6s %7s | %6s %7s\n",
++			"zone/frame", "calls", "ms", "KB", "mmap", "ms", "munmap", "ms", "ioctl", "ms", "sleep", "ms");
++		for (int z = 0; z < Z_COUNT; z++) {
++			const Acc &a = acc[z];
++			if (!a.calls)
++				continue;
++			fprintf(logFile, "%-16s %8.2f %8.3f %8.1f | %6.2f %7.3f | %6.2f %7.3f | %6.1f %7.3f | %6.2f %7.3f\n",
++				names[z], a.calls / f, a.ns / f / 1e6, a.bytes / f / 1024.0,
++				a.sn[0] / f, a.sns[0] / f / 1e6, a.sn[1] / f, a.sns[1] / f / 1e6,
++				a.sn[2] / f, a.sns[2] / f / 1e6, a.sn[3] / f, a.sns[3] / f / 1e6);
++		}
++		for (int i = 0; i < 16 && texSizes[i].n; i++)
++			fprintf(logFile, "tex_image %dx%d fmt %d: %.2f/frame\n", texSizes[i].w, texSizes[i].h, texSizes[i].fmt, texSizes[i].n / f);
++		static const char *const kinds[4] = { "new", "hashchg", "video", "mismatch" };
++		for (int i = 0; i < 24 && emuTex[i].n; i++)
++			fprintf(logFile, "emu tex %-8s gefmt %d clut %d %dx%d @%02x: %.2f/frame\n", kinds[emuTex[i].kind], emuTex[i].fmt, emuTex[i].clut,
++				emuTex[i].w, emuTex[i].h, emuTex[i].addr >> 24, emuTex[i].n / f);
++		fflush(logFile);
++		cpuStart = cpu;
++	}
++	for (int z = 0; z < Z_COUNT; z++) {
++		Acc &a = acc[z];
++		a.calls = a.ns = a.bytes = 0;
++		for (int i = 0; i < 4; i++) { a.sn[i] = 0; a.sns[i] = 0; }
++	}
++	for (int i = 0; i < 16; i++)
++		texSizes[i].n = 0;
++	for (int i = 0; i < 24; i++)
++		emuTex[i].n = 0;
++	draws = frames = 0;
++	winStart = t;
++}
++
++}  // namespace GLTrace
++#endif
+diff --git a/Common/GPU/OpenGL/GLTrace.h b/Common/GPU/OpenGL/GLTrace.h
+new file mode 100644
+index 0000000..3edd5f3
+--- /dev/null
++++ b/Common/GPU/OpenGL/GLTrace.h
+@@ -0,0 +1,113 @@
++#pragma once
++
++/**
++ * @file GLTrace.h
++ * @brief RG35XX diagnosis only: per-zone timing of the GL render thread.
++ *
++ * Compiled in only with -DRG35XX_GLTRACE; otherwise every macro is empty and
++ * the release build is unchanged. Each zone accumulates calls, wall time,
++ * bytes and the driver syscalls (mmap/munmap/ioctl/sleep) that happened inside
++ * it. The syscall counters come from an optional LD_PRELOAD shim (gltrace_shim.so)
++ * found with dlsym; without it those columns stay at zero. A report is
++ * appended to $GLTRACE_LOG (default /userdata/ppsspp-trace/gltrace.log) every
++ * ~5 s of presented frames.
++ */
++
++#ifdef RG35XX_GLTRACE
++
++#include <cstdint>
++
++namespace GLTrace {
++
++/** @brief Zones of the render thread. Init and step zones follow their enum order. */
++enum Zone {
++	Z_WAIT,      ///< ThreadFrame waiting for the emu thread to queue work
++	Z_SWAP,      ///< swapFunction_ (libretro present)
++	Z_DELETE,    ///< deleter_prev.Perform: GL object deletion
++	Z_INIT,      ///< RunInitSteps, whole
++	Z_FLUSH,     ///< push buffer Flush (glBufferSubData)
++	Z_STEPS,     ///< RunSteps, whole
++	Z_I_FIRST,   ///< init step zones start here, GLRInitStepType order
++	Z_S_FIRST = Z_I_FIRST + 10, ///< step zones start here, GLRStepType order
++	Z_C_TEXSUB = Z_S_FIRST + 6, ///< glTexSubImage2D of the TEXTURE_SUBIMAGE render command
++	Z_P_BINDFB,  ///< PerformBindFramebufferAsRenderTarget at the start of a render pass
++	Z_CMD_FIRST, ///< render command zones start here, GLRRenderCommand order (23)
++	Z_D_FIRST = Z_CMD_FIRST + 23, ///< draws by slot-0 texture: none, framebuffer, created recently, older
++	Z_E_DLQ = Z_D_FIRST + 4, ///< emu thread: GPUCommon::ProcessDLQueue (GE lists, flushes included)
++	Z_E_FLUSH,   ///< emu thread: DrawEngineGLES::Flush
++	Z_E_HW,      ///< emu thread: hardware transform path of a flush
++	Z_E_SW,      ///< emu thread: software transform path of a flush
++	Z_E_DECODE,  ///< emu thread: DecodeVerts
++	Z_E_CLIP,    ///< emu thread: DecodeClipCull (CPU clipping)
++	Z_E_TEX,     ///< emu thread: TextureCache ApplyTexture
++	Z_E_SWT,     ///< emu thread: RunSoftwareTransform
++	Z_E_PRIM,    ///< emu thread: Execute_Prim (flushes it triggers included)
++	Z_E_CULL,    ///< emu thread: TestBoundingBoxFast (CPU culling of a prim)
++	Z_E_BBOX,    ///< emu thread: Execute_BoundingBox
++	Z_E_LOOP,    ///< emu thread: FastRunLoop (GE command loop)
++	Z_E_CULLED,  ///< emu thread: prims the CPU bounding box test culled (bytes = vertices * 1024)
++	Z_E_SWR_THROUGH, ///< emu thread: software flush, through mode (bytes = vertices * 1024)
++	Z_E_SWR_PRIM,    ///< emu thread: software flush, rectangles/lines/points
++	Z_E_SWR_FLAT,    ///< emu thread: software flush, FlatZ
++	Z_E_SWR_CLIP,    ///< emu thread: software flush, SoftClipCull (Z outside)
++	Z_E_SWR_OTHER,   ///< emu thread: software flush, other reason
++	Z_E_SCC_GPUZ,    ///< bbox: SoftClipCull because... (bytes = vertices * 1024) cpuCulls off: GPU does Z (should not happen)
++	Z_E_SCC_NODC,    ///< bbox: SoftClipCull, depth clip disabled
++	Z_E_SCC_FLAT,    ///< bbox: SoftClipCull, flat shading (CpuCanClipAll false)
++	Z_E_SCC_TEXGEN,  ///< bbox: SoftClipCull, normal-based texgen (CpuCanClipAll false)
++	Z_E_SCC_PLANES,  ///< bbox: SoftClipCull, clipPlanesDoIt without CorrectCullAfterClip
++	Z_E_SCC_OTHER,   ///< bbox: SoftClipCull, other
++	Z_E_CPUCULL_SET, ///< bbox: CpuCull flag set (hardware transform + CPU clip)
++	Z_COUNT,
++};
++
++/** @brief Opens zone @p z on the render thread. */
++void Begin(int z);
++/** @brief Closes zone @p z, adding @p bytes to its byte counter. */
++void End(int z, uint64_t bytes = 0);
++/** @brief Counts one draw call. */
++void Draw();
++/** @brief Notes one glTexImage2D of @p w x @p h in Draw::DataFormat @p fmt (top sizes go in the report). */
++void TexImage(int w, int h, int fmt);
++/** @brief Remembers a texture object just created (CREATE_TEXTURE init step). */
++void NoteNewTex(const void *tex);
++/** @brief True if @p tex is one of the last 16 textures created. */
++bool IsNewTex(const void *tex);
++/** @brief Emu thread: a texture cache build. @p kind 0 new, 1 hash changed, 2 video, 3 params mismatch;
++ *         @p fmt the GE texture format, @p clutFmt the GE CLUT format (-1 if not indexed). */
++void EmuTex(int kind, int fmt, int clutFmt, int w, int h, uint32_t addr);
++/** @brief Marks one presented frame; writes the report when the window is full. */
++void Present();
++
++/** @brief Times the enclosing scope as zone @p z. */
++struct Scope {
++	explicit Scope(int z) : z_(z) { Begin(z); }
++	~Scope() { End(z_); }
++	int z_;
++};
++
++}  // namespace GLTrace
++
++#define GLT_SCOPE(z) GLTrace::Scope gltScope_##__LINE__(z)
++#define GLT_BEGIN(z) GLTrace::Begin(z)
++#define GLT_END(z) GLTrace::End(z)
++#define GLT_END_BYTES(z, b) GLTrace::End((z), (b))
++#define GLT_DRAW() GLTrace::Draw()
++#define GLT_TEXIMAGE(w, h, f) GLTrace::TexImage((w), (h), (int)(f))
++#define GLT_PRESENT() GLTrace::Present()
++#define GLT_NEWTEX(t) GLTrace::NoteNewTex(t)
++#define GLT_EMUTEX(k, f, c, w, h, a) GLTrace::EmuTex((k), (f), (c), (w), (h), (a))
++
++#else
++
++#define GLT_SCOPE(z) ((void)0)
++#define GLT_BEGIN(z) ((void)0)
++#define GLT_END(z) ((void)0)
++#define GLT_END_BYTES(z, b) ((void)0)
++#define GLT_DRAW() ((void)0)
++#define GLT_TEXIMAGE(w, h, f) ((void)0)
++#define GLT_PRESENT() ((void)0)
++#define GLT_NEWTEX(t) ((void)0)
++#define GLT_EMUTEX(k, f, c, w, h, a) ((void)0)
++
++#endif
+diff --git a/Common/Math/CrossSIMD.h b/Common/Math/CrossSIMD.h
+index ea05f9f..0f73a39 100644
+--- a/Common/Math/CrossSIMD.h
++++ b/Common/Math/CrossSIMD.h
+@@ -924,10 +924,28 @@ struct Vec4F32 {
+ 	Vec4F32 ShuffleWWWW() const { return Vec4F32{vdupq_lane_f32(vget_high_f32(v), 1)}; }
+ 
+ 	Vec4S32 CompareEq(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vceqq_f32(v, other.v)) }; }
++#if !PPSSPP_ARCH(ARM64_NEON) && defined(__GNUC__) && !defined(__clang__)
++	/**
++	 * @brief Ordered float compares as single NEON instructions on 32-bit ARM with GCC.
++	 *
++	 * GCC's arm_neon.h implements vcgeq/vcgtq/vcleq/vcltq_f32 as generic vector compares. Without -ffast-math
++	 * (NEON flushes denormals, so it isn't IEEE) GCC splits those into four VFP compares with an FPSCR read
++	 * (vmrs) each, every lane going through a core register: about 40 instructions with pipeline stalls on
++	 * the Cortex-A9, where this is one vcge/vcgt. Only denormal inputs compare differently (as zero).
++	 *
++	 * @param other The right-hand operand.
++	 * @return All ones in the lanes where the comparison holds, zero elsewhere.
++	 */
++	Vec4S32 CompareLt(Vec4F32 other) const { int32x4_t r; __asm__("vcgt.f32 %q0, %q2, %q1" : "=w"(r) : "w"(v), "w"(other.v)); return Vec4S32{ r }; }
++	Vec4S32 CompareGt(Vec4F32 other) const { int32x4_t r; __asm__("vcgt.f32 %q0, %q1, %q2" : "=w"(r) : "w"(v), "w"(other.v)); return Vec4S32{ r }; }
++	Vec4S32 CompareLe(Vec4F32 other) const { int32x4_t r; __asm__("vcge.f32 %q0, %q2, %q1" : "=w"(r) : "w"(v), "w"(other.v)); return Vec4S32{ r }; }
++	Vec4S32 CompareGe(Vec4F32 other) const { int32x4_t r; __asm__("vcge.f32 %q0, %q1, %q2" : "=w"(r) : "w"(v), "w"(other.v)); return Vec4S32{ r }; }
++#else
+ 	Vec4S32 CompareLt(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vcltq_f32(v, other.v)) }; }
+ 	Vec4S32 CompareGt(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vcgtq_f32(v, other.v)) }; }
+ 	Vec4S32 CompareLe(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vcleq_f32(v, other.v)) }; }
+ 	Vec4S32 CompareGe(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vcgeq_f32(v, other.v)) }; }
++#endif
+ 
+ 	// One of many possible solutions. Sometimes we could also use vld4q_f32 probably..
+ 	static void Transpose(Vec4F32 &col0, Vec4F32 &col1, Vec4F32 &col2, Vec4F32 &col3) {
+diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
+index 74b94de..3a78e18 100644
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -31,6 +31,8 @@
+ #include "Core/Config.h"
+ #include "GPU/GPUCommon.h"
+ #include "GPU/Common/DrawEngineCommon.h"
++#include "Common/GPU/OpenGL/GLTrace.h"
++#include <cstdlib>
+ #include "GPU/Common/FramebufferManagerCommon.h"
+ #include "GPU/GPUStateSIMDUtil.h"
+ #include "GPU/Common/SplineCommon.h"
+@@ -385,7 +387,14 @@ static inline Vec4F32 BoundingBoxPos(const s8 *data) {
+ 
+ // a / b, rounded correctly (ARM32 NEON can only approximate it).
+ static inline Vec4F32 DivideExact(Vec4F32 a, Vec4F32 b) {
+-#if PPSSPP_ARCH(ARM_NEON) && !PPSSPP_ARCH(ARM64_NEON)
++#if PPSSPP_ARCH(ARM_NEON) && !PPSSPP_ARCH(ARM64_NEON) && defined(__GNUC__) && !defined(__clang__)
++	// GCC extracts the lanes below through core registers (NEON to ARM transfers stall the Cortex-A9). Pinned
++	// to q0/q1, whose lanes are s0-s7, the four VFP divides work in place.
++	register float32x4_t ra __asm__("q0") = a.v;
++	register float32x4_t rb __asm__("q1") = b.v;
++	__asm__("vdiv.f32 s0, s0, s4\n\tvdiv.f32 s1, s1, s5\n\tvdiv.f32 s2, s2, s6\n\tvdiv.f32 s3, s3, s7" : "+w"(ra) : "w"(rb));
++	return Vec4F32{ ra };
++#elif PPSSPP_ARCH(ARM_NEON) && !PPSSPP_ARCH(ARM64_NEON)
+ 	// The VFP registers overlap the NEON ones, so these divide in place.
+ 	float32x4_t r = a.v;
+ 	r = vsetq_lane_f32(vgetq_lane_f32(a.v, 0) / vgetq_lane_f32(b.v, 0), r, 0);
+@@ -603,12 +612,40 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
+ 	// Otherwise the CPU clips at the near plane and culls like the GE, including the range culling after clipping, and
+ 	// the vertices stay on hardware transform, the same math as the other passes over the surface: mixing in software
+ 	// transform made those depth tests fail on PowerVR. What it can't clip is left to the clip distance.
+-	const bool cpuCulls = cpuCullSupported && !gpuDoesZ && (!clipPlanesDoIt || correctCullAfterClip) && gstate.isDepthClipEnabled() && (gstate_c.Use(GPU_USE_CLIP_DISTANCE) || CpuCanClipAll());
++	// Without clip distances (GLES2: PowerVR SGX), the clip planes can't do it, and leaving those draws out sent them
++	// to the software transform, for every vertex: about a fifth of the frame in WipEout Pure's races on the SGX540.
++	// The CPU clips the near plane like the GE, GL clips the far one, and the range is the fragment shader's.
++	bool planesNeedGPU = clipPlanesDoIt && !correctCullAfterClip && gstate_c.Use(GPU_USE_CLIP_DISTANCE);
++#ifdef RG35XX_GLTRACE
++	static const bool oldPlanesRule = getenv("RG35XX_OLDPLANES") != nullptr;
++	if (oldPlanesRule)
++		planesNeedGPU = clipPlanesDoIt && !correctCullAfterClip;
++#endif
++	const bool cpuCulls = cpuCullSupported && !gpuDoesZ && !planesNeedGPU && gstate.isDepthClipEnabled() && (gstate_c.Use(GPU_USE_CLIP_DISTANCE) || CpuCanClipAll());
+ 	if (cpuCulls) {
+ 		if (AnyCompareBitsSet(anyOutsideZ)) {
+ 			flags |= ClipInfoFlags::CpuCull;
++			GLT_BEGIN(GLTrace::Z_E_CPUCULL_SET);
++			GLT_END_BYTES(GLTrace::Z_E_CPUCULL_SET, (uint64_t)vertexCount * 1024);
+ 		}
+ 	} else if (AnyCompareBitsSet(anyOutsideZ) && !gpuDoesZ) {
++#ifdef RG35XX_GLTRACE
++		{
++			int why = GLTrace::Z_E_SCC_OTHER;
++			const GETexMapMode uvGen = gstate.getUVGenMode();
++			const bool normalTexGen = uvGen == GE_TEXMAP_ENVIRONMENT_MAP || (uvGen == GE_TEXMAP_TEXTURE_MATRIX && gstate.getUVProjMode() == GE_PROJMAP_NORMALIZED_NORMAL);
++			if (!gstate.isDepthClipEnabled())
++				why = GLTrace::Z_E_SCC_NODC;
++			else if (clipPlanesDoIt && !correctCullAfterClip)
++				why = GLTrace::Z_E_SCC_PLANES;
++			else if (gstate.getShadeMode() == GE_SHADE_FLAT)
++				why = GLTrace::Z_E_SCC_FLAT;
++			else if (gstate.isTextureMapEnabled() && normalTexGen)
++				why = GLTrace::Z_E_SCC_TEXGEN;
++			GLT_BEGIN(why);
++			GLT_END_BYTES(why, (uint64_t)vertexCount * 1024);
++		}
++#endif
+ 		// Some vertices were outside the Z clipping planes. Clip againt Z=-W in software (and do culling, too).
+ 		// Without cull distances the shader can't cull, and triangles entirely beyond the far plane would be
+ 		// depth clamped and drawn (the stands over the pitch in FIFA Soccer). Without clip distances it can't
+diff --git a/GPU/Common/FragmentShaderGenerator.cpp b/GPU/Common/FragmentShaderGenerator.cpp
+index 996cfb9..86e60e1 100644
+--- a/GPU/Common/FragmentShaderGenerator.cpp
++++ b/GPU/Common/FragmentShaderGenerator.cpp
+@@ -16,6 +16,7 @@
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
+ #include <cstdio>
++#include <cstdlib>
+ #include <sstream>
+ 
+ #include "Common/Log.h"
+@@ -66,6 +67,12 @@ bool GenerateFragmentShader(const FShaderID &id, char *buffer, const ShaderLangu
+ 		// Others don't, and some can't handle highp in the fragment shader.
+ 		highpFog = (gl_extensions.bugs & BUG_PVR_SHADER_PRECISION_BAD) ? true : false;
+ 		highpTexcoord = highpFog;
++#ifdef RG35XX_GLTRACE
++		// Trace builds: RG35XX_TEXMEDIUMP=1 interpolates texcoords at mediump, for GPU cost A/B on the SGX.
++		static const bool texMediump = getenv("RG35XX_TEXMEDIUMP") != nullptr;
++		if (texMediump)
++			highpTexcoord = false;
++#endif
+ 	}
+ 
+ 	bool texture3D = id.Bit(FS_BIT_3D_TEXTURE);
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 63ea5e3..2232a14 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -15,6 +15,7 @@
+ // Official git repository and contact information can be found at
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
++#include "Common/GPU/OpenGL/GLTrace.h"
+ #include "ppsspp_config.h"
+ 
+ #include <algorithm>
+@@ -63,14 +64,17 @@
+ 
+ // Below these sizes (in host memory, see EstimateTexMemoryUsage) nothing is evicted. Above them, textures
+ // that haven't been used for the kill age are. A single 2048x2048 replacement is 16MB.
+-#define TEXCACHE_MIN_PRESSURE 128 * 1024 * 1024
+-#define TEXCACHE_SECOND_MIN_PRESSURE 32 * 1024 * 1024
++// RG35XX (256 MB shared by CPU and GPU): v2.0's 128 MB / 32 MB would let the cache take half the RAM, so
++// the primary cache is kept at 32 MB and the secondary one at v1.x's 4 MB.
++#define TEXCACHE_MIN_PRESSURE 32 * 1024 * 1024
++#define TEXCACHE_SECOND_MIN_PRESSURE 4 * 1024 * 1024
+ 
+ // Decimate() only evicts textures unused for TEXTURE_SECOND_KILL_AGE frames, so a texture rewritten many
+ // times per frame fills the secondary cache with versions faster than they age. Above either of these,
+ // the least recently used ones go right away.
+-#define TEXCACHE_SECOND_MAX_BYTES 128 * 1024 * 1024
+-#define TEXCACHE_SECOND_MAX_ENTRIES 4096
++// RG35XX: 12 MB / 128 entries at most (v2.0: 128 MB / 4096).
++#define TEXCACHE_SECOND_MAX_BYTES 12 * 1024 * 1024
++#define TEXCACHE_SECOND_MAX_ENTRIES 128
+ 
+ static bool MatchFramebuffer(const TextureDefinition &entry, VirtualFramebuffer *framebuffer, u32 texaddrOffset, RasterChannel channel, bool useBufferedRendering, FramebufferMatchInfo *matchInfo);
+ static bool GetBestFramebufferCandidate(FramebufferManagerCommon *fbManager, const TextureDefinition &entry, u32 texAddrOffset, AttachCandidate *bestCandidate, const char *context);
+@@ -553,6 +557,11 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 		level = std::max(0, gstate.getTexLevelOffset16() / 16);
+ 	}
+ 	const u32 texaddr = gstate.getTextureAddress(level);
++	// RG35XX: set when the content of a cached texture changed and the rebuild gets a new entry.
++	bool contentChanged = false;
++	bool streaming = false;
++	const int curFrame = gpuStats.totals.numFlips;
++	u8 nextMissStreak = 0;
+ 	if (!Memory::IsValidTextureAddress(texaddr)) {
+ 		// Bind a null texture and return.
+ 		Unbind();
+@@ -769,6 +778,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 				if (skipHash || newFullHash != entry->fullhash) {
+ 					// The texture changed. Throw it in the secondary cache. Then we'll create a new entry later.
+ 					gpuStats.perFrame.numTexturesChanged++;
++					GLT_EMUTEX(isVideo ? 2 : 1, (int)texFormat, gstate.isTextureFormatIndexed() ? (int)gstate.getClutPaletteFormat() : -1, w, h, texaddr);
+ 					if (!isVideo) {
+ 						DEBUG_LOG(Log::TexCache, "%08x: Texture hash not matching: old %08x vs new %08x, reloading (%s) (w=%d h=%d maxSeenV=%d)", entry->addr, entry->fullhash, newFullHash, reason, w, h, entry->maxSeenV);
+ 					}
+@@ -791,9 +801,22 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 
+ 					const u64 secondKeyOld = (u64)entry->fullhash | ((u64)cluthash << 32);
+ 
++					// RG35XX: a texture whose last changes came within two frames of each other and never
++					// matched the secondary cache is streaming (rewritten every frame, like video). Its
++					// GL object is recycled for the rebuild: creating a texture costs ~2 ms on the SGX
++					// (first-draw conversion), refilling one is cheap. Textures that cycle between a few
++					// contents keep the secondary cache, which reuses them without any upload.
++					contentChanged = true;
++					const bool soon = curFrame - entry->lastChangeFrame <= 2;
++					nextMissStreak = soon ? (u8)std::min(entry->missStreak + 1, 255) : 1;
++					streaming = isVideo || (soon && entry->missStreak >= 2);
+ 					// Start by throwing the old entry into the secondary cache - but only if not video.
+ 					// If it's video, just drop it.
+-					if (!isVideo) {
++					if (streaming) {
++						RecycleTexture(entry);
++						delete entry;
++						entry = nullptr;
++					} else if (!isVideo) {
+ 						TexCache::iterator secondIterOld = secondCache_.find(secondKeyOld);
+ 						if (secondIterOld == secondCache_.end()) {
+ 							DEBUG_LOG(Log::TexCache, "%08x: Hash changed from old %08x to new %08x, moving old entry to secondary cache (%dx%d)", texaddr, entry->fullhash, newFullHash, w, h);
+@@ -837,6 +860,8 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 							TexCacheEntry *secondEntry = secondIterNew->second.release();
+ 							secondCache_.erase(secondIterNew);
+ 							entry = secondEntry;
++							entry->lastChangeFrame = curFrame;
++							entry->missStreak = 0;
+ 							// Make sure the address is correct.
+ 							if (entry->addr != texaddr) {
+ 								DEBUG_LOG(Log::TexCache, "%08x: Texture matched with secondary cache entry with hash %08x at other address %08x. Updating address.", texaddr, newFullHash, entry->addr);
+@@ -867,6 +892,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 			}
+ 		} else {
+ 			DEBUG_LOG(Log::TexCache, "%08x: Texture was not a match (%s), recreating (%dx%d).", texaddr, reason, w, h);
++			GLT_EMUTEX(3, (int)texFormat, gstate.isTextureFormatIndexed() ? (int)gstate.getClutPaletteFormat() : -1, w, h, texaddr);
+ 			// Wasn't a match even in format. Let's just delete it right away, since we know we need to rebuild it,
+ 			// and it's unlikely that putting it in the secondary cache will do us any good. We do that for things we rehash, though.
+ 			ReleaseTexture(entryIter->second.get(), true);
+@@ -978,8 +1004,15 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 	}
+ 
+ 	VERBOSE_LOG(Log::TexCache, "%08x: Creating new texture, hash %08x (maxSeenV=%d), w: %d h: %d, creating", texaddr, entry->fullhash, entry->maxSeenV, w, h);
++	GLT_EMUTEX(0, (int)texFormat, gstate.isTextureFormatIndexed() ? (int)gstate.getClutPaletteFormat() : -1, w, h, texaddr);
+ 
++	if (contentChanged) {
++		entry->lastChangeFrame = curFrame;
++		entry->missStreak = nextMissStreak;
++	}
++	rebuildStreaming_ = streaming || isVideo;
+ 	BuildTexture(entry);
++	rebuildStreaming_ = false;
+ 	ForgetLastTexture();  // is this needed?
+ 	return ApplyTextureFinish(entry, doBind);
+ }
+diff --git a/GPU/Common/TextureCacheCommon.h b/GPU/Common/TextureCacheCommon.h
+index fb03ec8..0267469 100644
+--- a/GPU/Common/TextureCacheCommon.h
++++ b/GPU/Common/TextureCacheCommon.h
+@@ -195,6 +195,10 @@ struct TexCacheEntry {
+ #endif
+ 	int lastFrame;
+ 	int lastSyncDomain;
++	// RG35XX: frame of the last content change, and how many changes in a row (each within two
++	// frames of the previous one) found nothing in the secondary cache. Streaming textures.
++	int lastChangeFrame = 0;
++	u8 missStreak = 0;
+ 	// Bytes of host memory the texture takes, set when it's built. See EstimateTexMemoryUsage.
+ 	u32 hostMemorySize = 0;
+ 
+@@ -482,6 +486,13 @@ class TextureCacheCommon {
+ 	virtual void Unbind() = 0;
+ 	virtual void BuildTexture(TexCacheEntry *const entry) = 0;
+ 	virtual void ReleaseTexture(TexCacheEntry *entry, bool delete_them) = 0;
++	/**
++	 * @brief RG35XX: drops a streaming texture (content changes every frame); backends may keep its
++	 *        object for the rebuild instead of creating a new one (default: release it).
++	 */
++	virtual void RecycleTexture(TexCacheEntry *entry) { ReleaseTexture(entry, true); }
++	/** @brief RG35XX: set just before BuildTexture when it rebuilds a streaming texture. */
++	bool rebuildStreaming_ = false;
+ 	VirtualFramebuffer *SetTextureFramebuffer(const AttachCandidate &candidate, RasterChannel *framebufferTextureChannel);
+ 	void Decimate(const TexCacheEntry *const exceptThisOne, bool forcePressure);  // forcePressure defaults to false.
+ 	void LimitSecondCache();
+diff --git a/GPU/Common/VertexShaderGenerator.cpp b/GPU/Common/VertexShaderGenerator.cpp
+index 972bedd..0e2ddaa 100644
+--- a/GPU/Common/VertexShaderGenerator.cpp
++++ b/GPU/Common/VertexShaderGenerator.cpp
+@@ -15,6 +15,8 @@
+ // Official git repository and contact information can be found at
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
++#include <cstdlib>
++
+ #include "Common/StringUtils.h"
+ #include "Common/GPU/OpenGL/GLFeatures.h"
+ #include "Common/GPU/ShaderWriter.h"
+@@ -71,6 +73,11 @@ bool GenerateVertexShader(const VShaderID &id, char *buffer, const ShaderLanguag
+ 	bool highpFog = false;
+ 	// Highp costs nothing here, and the fragment shader can then pick it up where it needs it (CLUT8 depal).
+ 	bool highpTexcoord = gstate_c.Use(GPU_USE_FULL_PRECISION_IN_FRAGMENT);
++#ifdef RG35XX_GLTRACE
++	static const bool texMediump = getenv("RG35XX_TEXMEDIUMP") != nullptr;
++	if (texMediump)
++		highpTexcoord = false;
++#endif
+ 
+ 	const bool isModeThrough = id.Bit(VS_BIT_IS_THROUGH);
+ 	const bool useHWTransform = id.Bit(VS_BIT_USE_HW_TRANSFORM);
+diff --git a/GPU/GLES/DrawEngineGLES.cpp b/GPU/GLES/DrawEngineGLES.cpp
+index 11514c7..49a2465 100644
+--- a/GPU/GLES/DrawEngineGLES.cpp
++++ b/GPU/GLES/DrawEngineGLES.cpp
+@@ -15,6 +15,7 @@
+ // Official git repository and contact information can be found at
+ // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
+ 
++#include "Common/GPU/OpenGL/GLTrace.h"
+ #include <algorithm>
+ 
+ #include "Common/LogReporting.h"
+@@ -253,6 +254,7 @@ void DrawEngineGLES::Flush() {
+ 		return;
+ 	}
+ 
++	GLT_SCOPE(GLTrace::Z_E_FLUSH);
+ 	GEPrimitiveType prim = prevPrim_;
+ 
+ 	bool useHWTransform = CanUseHardwareTransform(prim);
+@@ -299,6 +301,7 @@ void DrawEngineGLES::Flush() {
+ 	useHWTransform = vshader->UseHWTransform();  // In case shader compilation failed and it fell back.
+ 
+ 	if (useHWTransform) {
++		GLT_SCOPE(GLTrace::Z_E_HW);
+ 		int vertexCount;
+ 		int maxIndex;
+ 		bool useElements;
+@@ -306,9 +309,13 @@ void DrawEngineGLES::Flush() {
+ 			// If software skinning, or clipping on the CPU, we're predecoding into "decoded". So make sure we're done,
+ 			// then push that content.
+ 			if (cpuClip.active) {
++				GLT_BEGIN(GLTrace::Z_E_CLIP);
+ 				DecodeClipCull(&cpuClip, &prim, &vertexCount, &maxIndex, &useElements);
++				GLT_END(GLTrace::Z_E_CLIP);
+ 			} else {
++				GLT_BEGIN(GLTrace::Z_E_DECODE);
+ 				DecodeVerts(dec_, decoded_);
++				GLT_END(GLTrace::Z_E_DECODE);
+ 				cpuClip.numVerts = numDecodedVerts_;
+ 			}
+ 			uint32_t size = cpuClip.numVerts * cpuClip.fmt.stride;
+@@ -318,7 +325,9 @@ void DrawEngineGLES::Flush() {
+ 			// Figure out how much pushbuffer space we need to allocate.
+ 			int vertsToDecode = ComputeNumVertsToDecode();
+ 			u8 *dest = (u8 *)frameData.pushVertex->Allocate(vertsToDecode * dec_->GetDecVtxFmt().stride, 4, &vertexBuffer, &vertexBufferOffset);
++			GLT_BEGIN(GLTrace::Z_E_DECODE);
+ 			DecodeVerts(dec_, dest);
++			GLT_END(GLTrace::Z_E_DECODE);
+ 		}
+ 
+ 		if (!cpuClip.active) {
+@@ -342,7 +351,9 @@ void DrawEngineGLES::Flush() {
+ 		}
+ 
+ 		if (gstate_c.IsDirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS) && !gstate.isModeClear() && gstate.isTextureMapEnabled()) {
++			GLT_BEGIN(GLTrace::Z_E_TEX);
+ 			TextureApplyResult textureResult = textureCache_->ApplyTexture(true);
++			GLT_END(GLTrace::Z_E_TEX);
+ 			textureCache_->ApplySampler(textureResult, clipInfoFlags_ & ClipInfoFlags::FlatZ, false);
+ 			gstate_c.Clean(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
+ 		} else if (gstate.getTextureAddress(0) == (gstate.getFrameBufRawAddress() | 0x04000000)) {
+@@ -389,8 +400,26 @@ void DrawEngineGLES::Flush() {
+ 		}
+ 	} else {
+ 		PROFILE_LABEL("soft");
++		GLT_SCOPE(GLTrace::Z_E_SW);
++		GLT_BEGIN(GLTrace::Z_E_DECODE);
+ 		DecodeVerts(dec_, decoded_);
++		GLT_END(GLTrace::Z_E_DECODE);
+ 		int vertexCount = DecodeInds();
++#ifdef RG35XX_GLTRACE
++		{
++			int gltWhy = GLTrace::Z_E_SWR_OTHER;
++			if (gstate.isModeThrough())
++				gltWhy = GLTrace::Z_E_SWR_THROUGH;
++			else if (prim == GE_PRIM_RECTANGLES || prim <= GE_PRIM_LINE_STRIP)
++				gltWhy = GLTrace::Z_E_SWR_PRIM;
++			else if ((clipInfoFlags_ & ClipInfoFlags::Valid) && (clipInfoFlags_ & ClipInfoFlags::FlatZ))
++				gltWhy = GLTrace::Z_E_SWR_FLAT;
++			else if ((clipInfoFlags_ & ClipInfoFlags::Valid) && (clipInfoFlags_ & ClipInfoFlags::SoftClipCull))
++				gltWhy = GLTrace::Z_E_SWR_CLIP;
++			GLT_BEGIN(gltWhy);
++			GLT_END_BYTES(gltWhy, (uint64_t)vertexCount * 1024);
++		}
++#endif
+ 
+ 		bool hasColor = (lastVType_ & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
+ 		if (gstate.isModeThrough()) {
+@@ -424,7 +453,9 @@ void DrawEngineGLES::Flush() {
+ 		if (gstate_c.IsDirty(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS) && !gstate.isModeClear() && gstate.isTextureMapEnabled()) {
+ 			gstate_c.Clean(DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
+ 			gstate_c.dstSquared = false;
++			GLT_BEGIN(GLTrace::Z_E_TEX);
+ 			textureResult = textureCache_->ApplyTexture(true);
++			GLT_END(GLTrace::Z_E_TEX);
+ 			textureNeedsApply = true;
+ 		} else if (gstate.getTextureAddress(0) == (gstate.getFrameBufRawAddress() | 0x04000000)) {
+ 			// This catches the case of clearing a texture. (#10957)
+@@ -443,7 +474,9 @@ void DrawEngineGLES::Flush() {
+ 		params.clipInfoFlags = clipInfoFlags_;
+ 		params.trianglesReversed = BatchTrianglesReversed();
+ 
++		GLT_BEGIN(GLTrace::Z_E_SWT);
+ 		const SoftwareTransformAction action = RunSoftwareTransform(params, prim, dec_->VertexType(), dec_->GetDecVtxFmt(), numDecodedVerts_, VERTEX_BUFFER_MAX, vertexCount, inds, RemainingIndices(inds), &result);
++		GLT_END(GLTrace::Z_E_SWT);
+ 		if (textureNeedsApply) {
+ 			textureCache_->ApplySampler(textureResult, clipInfoFlags_ & ClipInfoFlags::FlatZ, result.pixelMapped);
+ 			if (gstate_c.dstSquared) {
+diff --git a/GPU/GLES/TextureCacheGLES.cpp b/GPU/GLES/TextureCacheGLES.cpp
+index 249752d..cab85fa 100644
+--- a/GPU/GLES/TextureCacheGLES.cpp
++++ b/GPU/GLES/TextureCacheGLES.cpp
+@@ -54,12 +54,46 @@ void TextureCacheGLES::ReleaseTexture(TexCacheEntry *entry, bool delete_them) {
+ 	// Delete even when !delete_them (device lost): the GLRTexture is a heap object that only the deleter
+ 	// frees, and the deleter skips the GL calls itself once the context is gone.
+ 	if (entry->textureName && render_) {
++		textureShapes_.erase(entry->textureName);
+ 		render_->DeleteTexture(entry->textureName);
+ 	}
+ 	entry->textureName = nullptr;
+ }
+ 
++/**
++ * @brief RG35XX: keeps the GL object of a streaming texture, so BuildTexture can refill it
++ *        (glTexSubImage2D) instead of creating a new one, which costs ~2 ms on the SGX.
++ * @param entry The entry being dropped; its textureName is taken over (or released).
++ */
++void TextureCacheGLES::RecycleTexture(TexCacheEntry *entry) {
++	auto it = entry->textureName ? textureShapes_.find(entry->textureName) : textureShapes_.end();
++	if (it == textureShapes_.end() || !render_) {
++		ReleaseTexture(entry, true);
++		return;
++	}
++	SpareTexture spare = it->second;
++	spare.lastFrame = entry->lastFrame;
++	spares_.push_back(spare);
++	entry->textureName = nullptr;
++	if (spares_.size() > kMaxSpares) {
++		textureShapes_.erase(spares_.front().tex);
++		render_->DeleteTexture(spares_.front().tex);
++		spares_.erase(spares_.begin());
++	}
++}
++
++/** @brief RG35XX: deletes every recycled texture object. */
++void TextureCacheGLES::DropSpares() {
++	for (const SpareTexture &spare : spares_) {
++		textureShapes_.erase(spare.tex);
++		if (render_)
++			render_->DeleteTexture(spare.tex);
++	}
++	spares_.clear();
++}
++
+ void TextureCacheGLES::Clear(bool delete_them) {
++	DropSpares();
+ 	TextureCacheCommon::Clear(delete_them);
+ }
+ 
+@@ -229,8 +263,27 @@ void TextureCacheGLES::BuildTexture(TexCacheEntry *const entry) {
+ 		dstFmt = Draw::DataFormat::R8_UNORM;
+ 	}
+ 
++	// RG35XX: a streaming texture refills a recycled object of the same shape (see RecycleTexture).
++	// Only one last drawn in an earlier frame: init steps run before the frame's draws, so refilling
++	// an object this frame already drew with would change what those draws show.
++	bool reused = false;
++
+ 	if (plan.depth == 1) {
+-		entry->textureName = render_->CreateTexture(GL_TEXTURE_2D, tw, th, 1, plan.levelsToCreate);
++		if (rebuildStreaming_) {
++			const int curFrame = gpuStats.totals.numFlips;
++			for (size_t i = 0; i < spares_.size(); i++) {
++				const SpareTexture &spare = spares_[i];
++				if (spare.w == tw && spare.h == th && spare.levels == plan.levelsToCreate && spare.fmt == dstFmt && spare.lastFrame < curFrame) {
++					entry->textureName = spare.tex;
++					spares_.erase(spares_.begin() + i);
++					reused = true;
++					break;
++				}
++			}
++		}
++		if (!reused)
++			entry->textureName = render_->CreateTexture(GL_TEXTURE_2D, tw, th, 1, plan.levelsToCreate);
++		textureShapes_[entry->textureName] = SpareTexture{ entry->textureName, tw, th, plan.levelsToCreate, dstFmt, 0 };
+ 	} else {
+ 		_dbg_assert_(draw_->GetDeviceCaps().texture3DSupported);
+ 		entry->textureName = render_->CreateTexture(GL_TEXTURE_3D, tw, th, plan.depth, 1);
+@@ -308,7 +361,10 @@ void TextureCacheGLES::BuildTexture(TexCacheEntry *const entry) {
+ 			LoadTextureLevel(*entry, data, dataSize, stride, plan, srcLevel, dstFmt, TexDecodeFlags::REVERSE_COLORS);
+ 
+ 			// NOTE: TextureImage takes ownership of data, so we don't free it afterwards.
+-			render_->TextureImage(entry->textureName, i, mipWidth, mipHeight, 1, dstFmt, data, GLRAllocType::ALIGNED);
++			if (reused)
++				render_->TextureSubImageInit(entry->textureName, i, 0, 0, mipWidth, mipHeight, dstFmt, data, GLRAllocType::ALIGNED);
++			else
++				render_->TextureImage(entry->textureName, i, mipWidth, mipHeight, 1, dstFmt, data, GLRAllocType::ALIGNED);
+ 		}
+ 
+ 		bool genMips = plan.levelsToCreate > plan.levelsToLoad;
+diff --git a/GPU/GLES/TextureCacheGLES.h b/GPU/GLES/TextureCacheGLES.h
+index 2c602c0..1154069 100644
+--- a/GPU/GLES/TextureCacheGLES.h
++++ b/GPU/GLES/TextureCacheGLES.h
+@@ -17,6 +17,9 @@
+ 
+ #pragma once
+ 
++#include <unordered_map>
++#include <vector>
++
+ #include "Common/GPU/OpenGL/GLFeatures.h"
+ #include "Common/GPU/OpenGL/GLCommon.h"
+ #include "Common/GPU/OpenGL/GLRenderManager.h"
+@@ -57,6 +60,7 @@ class TextureCacheGLES : public TextureCacheCommon {
+ 
+ 	void Unbind() override;
+ 	void ReleaseTexture(TexCacheEntry *entry, bool delete_them) override;
++	void RecycleTexture(TexCacheEntry *entry) override;
+ 
+ 	void BindAsClutTexture(Draw::Texture *tex, bool smooth) override;
+ 	void *GetNativeTextureView(const TexCacheEntry *entry, bool flat) const override;
+@@ -72,6 +76,20 @@ class TextureCacheGLES : public TextureCacheCommon {
+ 
+ 	GLRTexture *lastBoundTexture_ = nullptr;
+ 
++	/** @brief RG35XX: a texture object kept for the next rebuild of a streaming texture of the same shape. */
++	struct SpareTexture {
++		GLRTexture *tex;
++		int w, h, levels;
++		Draw::DataFormat fmt;
++		int lastFrame;  ///< last frame that drew with it; reused only in a later frame
++	};
++	/** @brief Shape of every 2D texture this cache built, so a recycled one can be matched. */
++	std::unordered_map<GLRTexture *, SpareTexture> textureShapes_;
++	/** @brief Recycled objects, oldest first; at most kMaxSpares (they hold GPU memory). */
++	std::vector<SpareTexture> spares_;
++	static constexpr size_t kMaxSpares = 4;
++	void DropSpares();
++
+ 	FramebufferManagerGLES *framebufferManagerGL_;
+ 	DrawEngineGLES *drawEngine_;
+ 
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index a863516..1b97359 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -1,3 +1,4 @@
++#include "Common/GPU/OpenGL/GLTrace.h"
+ #include "ppsspp_config.h"
+ 
+ #include <algorithm>  // std::remove
+@@ -950,6 +951,7 @@ inline void GPUCommon::UpdateState(GPURunState state) {
+ 
+ // This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
+ DLResult GPUCommon::ProcessDLQueue() {
++	GLT_SCOPE(GLTrace::Z_E_DLQ);
+ 	if (!resumingFromDebugBreak_) {
+ 		startingTicks = CoreTiming::GetTicks(currentMIPS);
+ 		cyclesExecuted = 0;
+@@ -1476,6 +1478,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
+ }
+ 
+ void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
++	GLT_SCOPE(GLTrace::Z_E_BBOX);
+ 	// Just resetting, nothing to check bounds for.
+ 	const u32 count = op & 0xFFFF;
+ 	if (count == 0) {
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index d554114..ec55dcd 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -1,3 +1,4 @@
++#include "Common/GPU/OpenGL/GLTrace.h"
+ #include "Common/Profiler/Profiler.h"
+ 
+ #include "Common/GPU/thin3d.h"
+@@ -812,6 +813,7 @@ void GPUCommonHW::ExecuteOp(u32 op, u32 diff) {
+ 
+ void GPUCommonHW::FastRunLoop(DisplayList &list) {
+ 	PROFILE_THIS_SCOPE("gpuloop");
++	GLT_SCOPE(GLTrace::Z_E_LOOP);
+ 
+ 	if (!Memory::IsValidAddress(list.pc)) {
+ 		// We're having some serious problems here, just bail and try to limp along and not crash the app.
+@@ -873,6 +875,7 @@ static DrawnBounds ScissorBounds() {
+ }
+ 
+ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
++	GLT_SCOPE(GLTrace::Z_E_PRIM);
+ 	// This drives all drawing. All other state we just buffer up, then we apply it only
+ 	// when it's time to draw. As most PSP games set state redundantly ALL THE TIME, this is a huge optimization.
+ 
+@@ -1056,9 +1059,14 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
+ 	}
+ 	if (!passCulling && !discardLines) {
+ 		// Do software culling.
+-		if (drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, verts, inds, count, decoder, vertexType, &flags, drawEngineCommon_->CpuCullSupported())) {
++		GLT_BEGIN(GLTrace::Z_E_CULL);
++		const bool gltCullPass = drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, verts, inds, count, decoder, vertexType, &flags, drawEngineCommon_->CpuCullSupported());
++		GLT_END_BYTES(GLTrace::Z_E_CULL, (uint64_t)count * 1024);
++		if (gltCullPass) {
+ 			passCulling = true;
+ 		} else {
++			GLT_BEGIN(GLTrace::Z_E_CULLED);
++			GLT_END_BYTES(GLTrace::Z_E_CULLED, (uint64_t)count * 1024);
+ 			gpuStats.perFrame.numCulledDraws++;
+ 		}
+ 	}
+@@ -1170,9 +1178,14 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
+ 			}
+ 			if (!passCulling) {
+ 				// Do software culling.
+-				if (drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, verts, inds, count, decoder, vertexType, &flags, drawEngineCommon_->CpuCullSupported())) {
++				GLT_BEGIN(GLTrace::Z_E_CULL);
++				const bool gltCullPass = drawEngineCommon_->TestBoundingBoxFast(gstate_c.cullMatrix, verts, inds, count, decoder, vertexType, &flags, drawEngineCommon_->CpuCullSupported());
++				GLT_END_BYTES(GLTrace::Z_E_CULL, (uint64_t)count * 1024);
++				if (gltCullPass) {
+ 					passCulling = true;
+ 				} else {
++					GLT_BEGIN(GLTrace::Z_E_CULLED);
++					GLT_END_BYTES(GLTrace::Z_E_CULLED, (uint64_t)count * 1024);
+ 					gpuStats.perFrame.numCulledDraws++;
+ 				}
+ 			}
+diff --git a/build-rg35xx.sh b/build-rg35xx.sh
+new file mode 100755
+index 0000000..ba3043e
+--- /dev/null
++++ b/build-rg35xx.sh
+@@ -0,0 +1,20 @@
++#!/bin/sh
++##
++# @file build-rg35xx.sh
++# @brief Builds ppsspp_libretro.so (v2.0 + cores/patches/ppsspp-v2.0-rg35xx-lowram.patch) for the RG35XX.
++#
++# Run inside the koriki container (Buildroot GCC 12.2, /opt/rg35xx). Same flags as our other cores:
++# -O3, Cortex-A9 NEON hard-float, LTO, gc-sections, stripped.
++# X11 lookup disabled: the device has no X11 libraries (GPU would otherwise link libX11/libSM/libICE/libXext). Output: build-rg35xx/lib/ppsspp_libretro.so
++##
++set -e
++cd "$(dirname "$0")"
++FLAGS="-O3 -marm -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -fomit-frame-pointer -fno-stack-protector -fno-ident -ffunction-sections -fdata-sections -flto=auto"
++cmake -S . -B build-rg35xx -G "Unix Makefiles" \
++  -DCMAKE_TOOLCHAIN_FILE=/opt/rg35xx/share/buildroot/toolchainfile.cmake \
++  -DCMAKE_BUILD_TYPE=Release -DLIBRETRO=ON -DUSING_GLES2=ON -DARMV7=ON -DVULKAN=OFF -DUSING_EGL=OFF -DCMAKE_DISABLE_FIND_PACKAGE_X11=TRUE \
++  -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS" \
++  -DCMAKE_AR=/opt/rg35xx/bin/arm-buildroot-linux-gnueabihf-gcc-ar -DCMAKE_RANLIB=/opt/rg35xx/bin/arm-buildroot-linux-gnueabihf-gcc-ranlib \
++  -DCMAKE_SHARED_LINKER_FLAGS="-O3 -flto=auto -Wl,--gc-sections -Wl,-O1 -s"
++cmake --build build-rg35xx --target ppsspp_libretro -j"$(nproc)"
++ls -l build-rg35xx/lib/ppsspp_libretro.so 2>/dev/null || find build-rg35xx -name "ppsspp_libretro.so" -exec ls -l {} \;
+diff --git a/ext/lzma-sdk/CpuArch.c b/ext/lzma-sdk/CpuArch.c
+index 342280d..4ac9a42 100644
+--- a/ext/lzma-sdk/CpuArch.c
++++ b/ext/lzma-sdk/CpuArch.c
+@@ -907,6 +907,20 @@ static unsigned long MY_getauxval(int aux)
+ #endif
+ // MY_HWCAP_CHECK_FUNC (ASIMD)
+ #elif defined(MY_CPU_ARM)
++// RG35XX: the Buildroot sysroot has Linux 3.10 headers, older than these HWCAP2 bits (3.11); values from
++// the kernel's arch/arm/include/uapi/asm/hwcap.h
++#ifndef HWCAP2_AES
++#define HWCAP2_AES   (1 << 0)
++#endif
++#ifndef HWCAP2_SHA1
++#define HWCAP2_SHA1  (1 << 2)
++#endif
++#ifndef HWCAP2_SHA2
++#define HWCAP2_SHA2  (1 << 3)
++#endif
++#ifndef HWCAP2_CRC32
++#define HWCAP2_CRC32 (1 << 4)
++#endif
+   #define MY_HWCAP_CHECK_FUNC(name) \
+   BoolInt CPU_IsSupported_ ## name(void) { return (MY_getauxval(AT_HWCAP2) & (HWCAP2_ ## name)); }
+   MY_HWCAP_CHECK_FUNC_2(NEON, NEON)
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 3cab2da..62c950b 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -112,6 +112,9 @@ static std::mutex output_audio_buffer_mutex;
+ #define VSYNC_SWAP_INTERVAL_RUN_SPEED_THRESHOLD 5.0f
+ 
+ static bool libretro_supports_bitmasks = false;
++/** D-Pad mode (core option ppsspp_dpad_mode): what the D-Pad drives, for devices without a stick. */
++enum { DPAD_MODE_DPAD, DPAD_MODE_STICK, DPAD_MODE_STICK_DPAD };
++static int dpad_mode = DPAD_MODE_DPAD;
+ static bool show_ip_address_options = true;
+ static bool show_upnp_port_option = true;
+ static bool show_detect_frame_rate_option = true;
+@@ -691,6 +694,14 @@ static void check_variables(CoreParameter &coreParam)
+          g_Config.bAnalogIsCircular = true;
+    }
+ 
++   var.key = "ppsspp_dpad_mode";
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++      dpad_mode = !strcmp(var.value, "stick")      ? DPAD_MODE_STICK
++                : !strcmp(var.value, "stick_dpad") ? DPAD_MODE_STICK_DPAD
++                : DPAD_MODE_DPAD;
++   else
++      dpad_mode = DPAD_MODE_DPAD;
++
+    var.key = "ppsspp_analog_deadzone";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+       g_Config.fAnalogDeadzone = atof(var.value);
+@@ -1739,6 +1750,12 @@ static void retro_input(void) {
+             ret |= (1 << i);
+    }
+ 
++   // D-Pad mode: in "Stick" the D-Pad no longer reaches the game as the D-Pad.
++   const int16_t dpad = ret;
++   if (dpad_mode == DPAD_MODE_STICK)
++      ret &= ~((1 << RETRO_DEVICE_ID_JOYPAD_UP) | (1 << RETRO_DEVICE_ID_JOYPAD_DOWN) |
++               (1 << RETRO_DEVICE_ID_JOYPAD_LEFT) | (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT));
++
+    u32 buttons = 0;
+    u32 controlledButtons = 0;
+    for (i = 0; i < sizeof(map) / sizeof(*map); i++) {
+@@ -1754,6 +1771,17 @@ static void retro_input(void) {
+    float x_right = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X) / 32767.0f;
+    float y_right = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y) / -32767.0f;
+ 
++   /* D-Pad as the left stick, for devices without one: only while the real
++    * stick is neutral. Full deflection on the cardinals, 1/sqrt(2) per axis on
++    * the diagonals so the stick stays inside its round gate. PSP Y is up. */
++   if (dpad_mode != DPAD_MODE_DPAD && x_left == 0.0f && y_left == 0.0f) {
++      const int dx = !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT)) - !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_LEFT));
++      const int dy = !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_UP))    - !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_DOWN));
++      const float mag = (dx && dy) ? 0.70710678f : 1.0f;
++      x_left = dx * mag;
++      y_left = dy * mag;
++   }
++
+    // Analog circle vs square gate compensation,
+    // deadzone and sensitivity copied from ControlMapper.cpp's
+    // ConvertAnalogStick and MapAxisValue functions
+@@ -1907,7 +1935,10 @@ size_t retro_serialize_size(void)
+    if (useEmuThread)
+       EmuThreadPause();
+ 
+-   return (CChunkFileReader::MeasurePtr(state) + 0x800000) & ~0x7FFFFF;
++   // RG35XX: rounded to 1 MB, not 8: the frontend holds a state this size in memory, and on a 256 MB
++   // console up to 8 MB of padding is what tips a big game (GTA: Chinatown Wars) into the OOM killer.
++   // The MB on top still leaves room for the state to grow before retro_serialize().
++   return (CChunkFileReader::MeasurePtr(state) + 0x100000) & ~0xFFFFF;
+    // We don't unpause intentionally
+ }
+ 
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index 4ee024c..86b3158 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -491,6 +491,21 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       BOOL_OPTIONS,
+       "disabled"
+    },
++   {
++      "ppsspp_dpad_mode",
++      "D-Pad Mode",
++      NULL,
++      "For devices without an analog stick. D-Pad: the PSP D-Pad only. Stick: the D-Pad moves the analog stick only. Stick + D-Pad: both at once. The stick moves only while the real stick is neutral.",
++      NULL,
++      "input",
++      {
++         { "dpad",       "D-Pad" },
++         { "stick",      "Stick" },
++         { "stick_dpad", "Stick + D-Pad" },
++         { NULL, NULL },
++      },
++      "dpad"
++   },
+    {
+       "ppsspp_analog_deadzone",
+       "Analog Deadzone",

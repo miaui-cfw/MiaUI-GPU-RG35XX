@@ -8,11 +8,21 @@ SD_DEVICE="/dev/mmcblk1p"
 case "$1" in
     start)
 	SD_SWAP_FOUND=false
+	ZRAM_ON=false
+
+	# zram (compressed RAM) goes on FIRST: busybox swapon has no -p, and the kernel gives
+	# each new swap a lower priority, so zram is used before the slow SD and the SD only
+	# takes what overflows. zram is a module: it takes no RAM until a [SWP] game needs it.
+	[ -e /sys/block/zram0 ] || insmod /lib/modules/$(uname -r)/zram.ko num_devices=1
+	echo 1 > /sys/block/zram0/reset 2>/dev/null
+	if echo "$ZRAM_SIZE" > /sys/block/zram0/disksize 2>/dev/null && mkswap /dev/zram0 >/dev/null 2>&1 \
+	   && swapon /dev/zram0 2>/dev/null; then
+		ZRAM_ON=true
+	fi
 
 	for i in $(seq 1 $MAX_PARTITIONS); do
             PART="${SD_DEVICE}${i}"
             if [ -b "$PART" ]; then
-                # Intentamos activar la swap de la SD primero
                 if swapon "$PART" 2>/dev/null; then
                     echo "Swap detected ($PART)."
                     SD_SWAP_FOUND=true
@@ -20,26 +30,23 @@ case "$1" in
             fi
         done
 
-	if [ "$SD_SWAP_FOUND" = true ]; then
+	if [ "$SD_SWAP_FOUND" != true ]; then
+		# No SD swap: the [SWP] games need it, undo zram too
+		swapoff /dev/zram0 2>/dev/null
 		echo 1 > /sys/block/zram0/reset 2>/dev/null
-		echo 64M > /sys/block/zram0/disksize
-
-		mkswap /dev/zram0
-		if swapon /dev/zram0 2>/dev/null; then
-    		exit 0 # OK
-    else
-        exit 2
-    fi
-  else
-    exit 1
+		rmmod zram 2>/dev/null
+		exit 1
 	fi
+	[ "$ZRAM_ON" = true ] || exit 2
+	exit 0 # OK
     ;;
 
     stop)
 
 	swapoff /dev/zram0 2>/dev/null
         echo 1 > /sys/block/zram0/reset 2>/dev/null
-        
+	rmmod zram 2>/dev/null
+
         for i in $(seq 1 $MAX_PARTITIONS); do
             swapoff "${SD_DEVICE}${i}" 2>/dev/null
         done

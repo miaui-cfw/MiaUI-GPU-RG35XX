@@ -60,6 +60,44 @@ run_next() {
 }
 # <<< launch fallback
 
+# >>> launch errors
+# Whatever MinUI launches gets its stdout + stderr on a FIFO read by
+# ringlog.elf, which keeps only the newest 8 KB in RAM (~20 KB process).
+# A launch that returns anything but 0 leaves its code, run time and command
+# in LAUNCH_ERR and its output in LAUNCH_LOG: minui.elf shows them on its next
+# start (and saves them to Profile/errorlogs only if the user asks).
+# No parsing: the exit code is the only signal. A launch.sh that hides its
+# program's code reports 0, and 0 is a clean exit.
+LAUNCH_LOG=/tmp/launch.log
+LAUNCH_ERR=/tmp/launch_error
+LAUNCH_FIFO=/tmp/launch.fifo
+
+run_logged() {
+	rm -f $LAUNCH_LOG $LAUNCH_ERR $LAUNCH_FIFO
+	start=$(date +%s)
+	# no ringlog (or no fifo): run as before, the code is still reported
+	if [ -x "$SYSTEM_BIN/ringlog.elf" ] && mkfifo $LAUNCH_FIFO 2>/dev/null; then
+		ringlog.elf $LAUNCH_LOG < $LAUNCH_FIFO &
+		rl=$!
+		run_next "$1" > $LAUNCH_FIFO 2>&1
+		status=$?
+		# done: ringlog writes what it has now, even if a helper the program
+		# left running still holds the fifo open
+		kill -USR1 $rl 2>/dev/null
+		wait $rl
+		rm -f $LAUNCH_FIFO
+	else
+		run_next "$1"
+		status=$?
+	fi
+	if [ $status -ne 0 ]; then
+		printf '%s\n%s\n%s\n' "$status" "$(( $(date +%s) - start ))" "$1" > $LAUNCH_ERR
+	else
+		rm -f $LAUNCH_LOG
+	fi
+}
+# <<< launch errors
+
 touch "$EXEC_PATH"
 while [ -f "$EXEC_PATH" ]; do
 	overclock.elf $CPU_SPEED_PERF
@@ -68,7 +106,7 @@ while [ -f "$EXEC_PATH" ]; do
 
 	if [ -f $NEXT_PATH ]; then
 		CMD=`cat $NEXT_PATH`
-		run_next "$CMD"
+		run_logged "$CMD"
 		rm -f $NEXT_PATH
 		overclock.elf $CPU_SPEED_PERF
 		sync

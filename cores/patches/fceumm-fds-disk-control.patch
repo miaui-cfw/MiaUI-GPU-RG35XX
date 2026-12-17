@@ -1,0 +1,208 @@
+diff --git a/src/drivers/libretro/libretro.c b/src/drivers/libretro/libretro.c
+index 3485976..f14a0a6 100644
+--- a/src/drivers/libretro/libretro.c
++++ b/src/drivers/libretro/libretro.c
+@@ -3800,6 +3800,121 @@ static const struct cartridge_db famicom_4p_db_list[] =
+    }
+ };
+ 
++/* Famicom Disk System sides through the libretro disk control interface,
++ * so a frontend can change them from its own menu instead of the
++ * side-change / insert buttons (which keep working). One image = one side
++ * of the loaded .fds; the sides can't be replaced or added. */
++
++/**
++ * @brief Ejects the disk or inserts the selected side.
++ * @param ejected true to empty the drive, false to insert the selected side.
++ * @return Always true.
++ */
++static bool fds_set_eject_state(bool ejected)
++{
++   FCEU_FDSSetInserted(!ejected);
++   return true;
++}
++
++/**
++ * @brief Whether the drive is empty.
++ * @return true when no side is inserted.
++ */
++static bool fds_get_eject_state(void)
++{
++   return !FCEU_FDSIsInserted();
++}
++
++/**
++ * @brief The selected side.
++ * @return The 0-based side the drive holds or will take on the next insert.
++ */
++static unsigned fds_get_image_index(void)
++{
++   return FCEU_FDSSelected();
++}
++
++/**
++ * @brief Selects the side for the next insert (the drive must be empty).
++ * @param index 0-based side.
++ * @return false when the disk is still inserted or the side doesn't exist.
++ */
++static bool fds_set_image_index(unsigned index)
++{
++   return FCEU_FDSSetSide(index) != 0;
++}
++
++/**
++ * @brief Number of sides in the loaded image.
++ * @return The side count.
++ */
++static unsigned fds_get_num_images(void)
++{
++   return FCEU_FDSSides();
++}
++
++/**
++ * @brief Sides come from the one .fds file: replacing one isn't supported.
++ * @param index Unused. @param info Unused.
++ * @return Always false.
++ */
++static bool fds_replace_image_index(unsigned index, const struct retro_game_info *info)
++{
++   (void)index;
++   (void)info;
++   return false;
++}
++
++/**
++ * @brief Adding sides isn't supported.
++ * @return Always false.
++ */
++static bool fds_add_image_index(void)
++{
++   return false;
++}
++
++/**
++ * @brief Short side label: disk number plus side letter ("1A", "1B", "2A"...).
++ * @param index 0-based side. @param label Output buffer. @param len Its size.
++ * @return false when the side doesn't exist.
++ */
++static bool fds_get_image_label(unsigned index, char *label, size_t len)
++{
++   if (!label || !len || index >= FCEU_FDSSides())
++      return false;
++   snprintf(label, len, "%u%c", 1 + (index >> 1), (index & 1) ? 'B' : 'A');
++   return true;
++}
++
++/**
++ * @brief Hands the FDS side interface to the frontend (FDS games only).
++ *
++ * Uses the extended interface when the frontend supports it, for the labels.
++ */
++static void fds_set_disk_control_interface(void)
++{
++   static struct retro_disk_control_ext_callback ext = {
++      fds_set_eject_state, fds_get_eject_state,
++      fds_get_image_index, fds_set_image_index, fds_get_num_images,
++      fds_replace_image_index, fds_add_image_index,
++      NULL, /* set_initial_image: the game always boots on side 1A */
++      NULL, /* get_image_path: every side is in the same file */
++      fds_get_image_label
++   };
++   static struct retro_disk_control_callback basic = {
++      fds_set_eject_state, fds_get_eject_state,
++      fds_get_image_index, fds_set_image_index, fds_get_num_images,
++      fds_replace_image_index, fds_add_image_index
++   };
++   unsigned version = 0;
++
++   if (environ_cb(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION, &version) && version >= 1)
++      environ_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, &ext);
++   else
++      environ_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, &basic);
++}
++
+ bool retro_load_game(const struct retro_game_info *info)
+ {
+    unsigned i, j;
+@@ -4196,6 +4311,9 @@ bool retro_load_game(const struct retro_game_info *info)
+    else
+       environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+ 
++   if (GameInfo->type == GIT_FDS)
++      fds_set_disk_control_interface();
++
+    for (i = 0; i < MAX_PORTS; i++) {
+       FCEUI_SetInput(i, SI_GAMEPAD, &nes_input.JSReturn, 0);
+       nes_input.type[i] = RETRO_DEVICE_JOYPAD;
+diff --git a/src/fds.c b/src/fds.c
+index afff0e8..9616b85 100644
+--- a/src/fds.c
++++ b/src/fds.c
+@@ -225,6 +225,50 @@ void FCEU_FDSSelect(void) {
+ 			1 + (SelectDisk >> 1), (TotalSides + 1) >> 1, (SelectDisk & 1) ? "B" : "A");
+ }
+ 
++/**
++ * @brief Number of disk sides in the loaded image (one per 65500-byte block).
++ * @return 0 when no FDS game is loaded.
++ */
++uint32_t FCEU_FDSSides(void) {
++	return TotalSides;
++}
++
++/**
++ * @brief The side the drive will take on the next insert.
++ * @return The selected side, 0-based (0 = disk 1 side A, 1 = disk 1 side B, ...).
++ */
++uint8_t FCEU_FDSSelected(void) {
++	return SelectDisk;
++}
++
++/**
++ * @brief Whether a disk is in the drive.
++ * @return 1 when a side is inserted, 0 when the drive is empty.
++ */
++int FCEU_FDSIsInserted(void) {
++	return InDisk != 255;
++}
++
++/**
++ * @brief Picks the side the next insert puts in, like the side-change button but direct and silent.
++ * @param side 0-based side number.
++ * @return 0 when the side doesn't exist or a disk is still in the drive (eject first), 1 otherwise.
++ */
++int FCEU_FDSSetSide(uint32_t side) {
++	if (InDisk != 255 || side >= TotalSides)
++		return 0;
++	SelectDisk = (uint8_t)side;
++	return 1;
++}
++
++/**
++ * @brief Ejects the disk or inserts the selected side, without the on-screen message.
++ * @param inserted 1 to insert the selected side, 0 to empty the drive.
++ */
++void FCEU_FDSSetInserted(int inserted) {
++	InDisk = inserted ? SelectDisk : 255;
++}
++
+ /* 2018/12/15 - update irq timings */
+ static void FP_FASTAPASS(1) FDSFix(int a) {
+ 	if ((IRQa & 2) && (FDSRegs[3] & 0x1)) {
+diff --git a/src/fds.h b/src/fds.h
+index 190ddbe..7358491 100644
+--- a/src/fds.h
++++ b/src/fds.h
+@@ -10,6 +10,12 @@ void FCEU_FDSInsert(int oride);
+ void FCEU_FDSEject(void);
+ void FCEU_FDSSelect(void);
+ 
++uint32_t FCEU_FDSSides(void);
++uint8_t FCEU_FDSSelected(void);
++int FCEU_FDSIsInserted(void);
++int FCEU_FDSSetSide(uint32_t side);
++void FCEU_FDSSetInserted(int inserted);
++
+ int FDSLoad(const char *name, FCEUFILE *fp);
+ 
+ #endif

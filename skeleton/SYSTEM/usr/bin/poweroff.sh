@@ -17,6 +17,11 @@ alsactl store 0 /userdata/system/.asound.state
 
 amixer -q set "speaker on off switch" "off"
 
+# The time of this clean shutdown: S02clock moves the clock forward to it on boot if the battery ran flat and
+# the RTC lost the time (one small write per shutdown, nothing else writes this file)
+DATETIME=/userdata/Profile/shared/datetime.txt
+date +'%F %T' > "$DATETIME.tmp" && mv "$DATETIME.tmp" "$DATETIME"
+
 sync
 
 /etc/init.d/rcK

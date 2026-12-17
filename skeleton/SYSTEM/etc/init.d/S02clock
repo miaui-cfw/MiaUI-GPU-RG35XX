@@ -1,0 +1,28 @@
+#!/bin/sh
+##
+# @file S02clock
+# @brief Keep the clock from going back in time after the battery ran flat.
+#
+# The system clock comes from the PMIC's RTC, which the kernel reads at boot. The RTC has no backup cell: when
+# the battery runs completely flat it loses the time and comes back with an old date. The in-game clocks
+# (GB/GBC/GBA cartridges with a clock, like Pokémon) count from the system time, so they would jump back or
+# break. poweroff.sh stores the time of every clean shutdown in datetime.txt; if the clock is earlier than
+# that on boot, it is set to that time and written back to the RTC. The games then only miss the time the
+# console was off without power.
+#
+# Runs after S01mount (/userdata) and before MinUI. Writes nothing to the card.
+##
+
+DATETIME=/userdata/Profile/shared/datetime.txt
+
+case "$1" in
+	start)
+		[ -f "$DATETIME" ] || exit 0
+		last=$(date -d "$(cat "$DATETIME")" +%s 2>/dev/null) || exit 0
+		if [ "$(date +%s)" -lt "$last" ]; then
+			date -s "@$last" > /dev/null && hwclock -w -u
+		fi
+		;;
+esac
+
+exit 0
