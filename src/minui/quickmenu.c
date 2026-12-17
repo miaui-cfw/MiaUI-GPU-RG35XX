@@ -36,7 +36,7 @@
 
 // the icon row, left to right; after it, pages opened from elsewhere (only
 // their title's icon and name are here): the Clock is a Settings row
-enum { ITEM_SETTINGS, ITEM_ACHIEVEMENTS, ITEM_NETWORK, ITEM_TOOLS, ITEM_COLLECTIONS, ITEM_ABOUT, ITEM_ROW_COUNT,
+enum { ITEM_SETTINGS, ITEM_MINARCH, ITEM_NETWORK, ITEM_TOOLS, ITEM_COLLECTIONS, ITEM_ABOUT, ITEM_ROW_COUNT,
        ITEM_CLOCK = ITEM_ROW_COUNT, ITEM_COUNT };
 static const struct {
     int icon;
@@ -44,19 +44,20 @@ static const struct {
     int kids; // still there in Kids Mode
 } items[ITEM_COUNT] = {
     [ITEM_SETTINGS]     = {ASSET_GEAR,    STR_QM_SETTINGS,     1},
-    [ITEM_ACHIEVEMENTS] = {ASSET_TROPHY,  STR_QM_ACHIEVEMENTS, 1},
+    [ITEM_MINARCH]      = {ASSET_GAMEPAD, STR_QM_MINARCH,      1}, // the emulator's global switches
     [ITEM_NETWORK]      = {ASSET_WIFI_SMALL, STR_QM_NETWORK,   0},
     [ITEM_TOOLS]        = {ASSET_WRENCH,  STR_QM_TOOLS,        0},
     [ITEM_COLLECTIONS]  = {ASSET_STAR,    STR_QM_COLLECTIONS,  1},
-    [ITEM_ABOUT]        = {ASSET_GAMEPAD, STR_QM_ABOUT,        1},
+    [ITEM_ABOUT]        = {ASSET_CAT,     STR_QM_ABOUT,        1},
     [ITEM_CLOCK]        = {ASSET_CLOCK,   STR_QM_CLOCK,        1},
 };
 
-enum { SCR_ROW, SCR_SETTINGS, SCR_ACHIEVEMENTS, SCR_NETWORK, SCR_CLOCK, SCR_ABOUT, SCR_CONFIRM, SCR_MESSAGE, SCR_USB_BUSY, SCR_COUNT };
+enum { SCR_ROW, SCR_SETTINGS, SCR_MINARCH, SCR_NETWORK, SCR_CLOCK, SCR_ABOUT, SCR_CONFIRM, SCR_MESSAGE, SCR_USB_BUSY, SCR_COUNT };
 
 // the rows of the option pages
 enum { SET_LANGUAGE, SET_SLEEP, SET_CLOCK_DATE, SET_KIDS, SET_TIME, SET_RESET_NB, SET_COUNT };
-enum { RA_ENABLED, RA_SOUND, RA_NOTIFY, RA_COUNT };
+// the MinArch page: the overlays, then the achievements
+enum { MA_OVERLAYS, RA_ENABLED, RA_SOUND, RA_NOTIFY, MA_COUNT };
 enum { NET_ADB, NET_ADB_NET, NET_ONLY, NET_OFF, NET_COUNT };
 static const struct {
     int label;
@@ -333,8 +334,8 @@ static int qm_rows(int screen, int* rows) {
         for (int i = 0; i < SET_COUNT; i++)
             if (!(qm.kids && i == SET_RESET_NB)) rows[n++] = i;
         break;
-    case SCR_ACHIEVEMENTS:
-        for (int i = 0; i < RA_COUNT; i++) rows[n++] = i;
+    case SCR_MINARCH:
+        for (int i = 0; i < MA_COUNT; i++) rows[n++] = i;
         break;
     case SCR_NETWORK:
         for (int i = 0; i < NET_COUNT; i++) rows[n++] = i;
@@ -349,8 +350,8 @@ static int qm_rowLabel(int screen, int row) {
         static const int ids[SET_COUNT] = {STR_QM_LANGUAGE, STR_QM_SLEEP_POWER, STR_QM_CLOCK_DATE, STR_QM_KIDS_MODE, STR_QM_SET_TIME, STR_NB_MENU_RESET};
         return ids[row];
     }
-    case SCR_ACHIEVEMENTS: {
-        static const int ids[RA_COUNT] = {STR_QM_RA_ENABLED, STR_QM_RA_SOUND, STR_QM_RA_NOTIFY};
+    case SCR_MINARCH: {
+        static const int ids[MA_COUNT] = {STR_QM_OVERLAYS, STR_QM_RA_ENABLED, STR_QM_RA_SOUND, STR_QM_RA_NOTIFY};
         return ids[row];
     }
     }
@@ -363,8 +364,8 @@ static int qm_rowDesc(int screen, int row) {
         static const int ids[SET_COUNT] = {STR_QM_DESC_LANGUAGE, STR_QM_DESC_SLEEP_POWER, STR_QM_DESC_CLOCK_DATE, STR_QM_DESC_KIDS_MODE, STR_QM_DESC_SET_TIME, STR_QM_DESC_RESET_NB};
         return ids[row];
     }
-    case SCR_ACHIEVEMENTS: {
-        static const int ids[RA_COUNT] = {STR_QM_DESC_RA_ENABLED, STR_QM_DESC_RA_SOUND, STR_QM_DESC_RA_NOTIFY};
+    case SCR_MINARCH: {
+        static const int ids[MA_COUNT] = {STR_QM_DESC_OVERLAYS, STR_QM_DESC_RA_ENABLED, STR_QM_DESC_RA_SOUND, STR_QM_DESC_RA_NOTIFY};
         return ids[row];
     }
     }
@@ -383,7 +384,7 @@ static int qm_valueCount(int screen, int row) {
         case SET_KIDS: return 2;
         }
         return 0; // Change Time / Date and Reset NekoBit only do something
-    case SCR_ACHIEVEMENTS: return row == RA_NOTIFY ? NOTIFY_COUNT : 2;
+    case SCR_MINARCH: return row == RA_NOTIFY ? NOTIFY_COUNT : 2;
     case SCR_NETWORK: return 3; // see qm_valueText
     }
     return 0;
@@ -399,8 +400,9 @@ static int qm_valueIndex(int screen, int row) {
         case SET_KIDS: return qm.kids;
         }
         return 0;
-    case SCR_ACHIEVEMENTS:
+    case SCR_MINARCH:
         switch (row) {
+        case MA_OVERLAYS: return GetOverlays() ? 1 : 0;
         case RA_ENABLED: return GetRAEnabled() ? 1 : 0;
         case RA_SOUND: return GetRASound() ? 1 : 0;
         }
@@ -429,7 +431,7 @@ static void qm_valueText(int screen, int row, int i, char* out, size_t size) {
         case SET_KIDS: snprintf(out, size, "%s", T(i ? STR_QM_ON : STR_QM_OFF)); break;
         }
         break;
-    case SCR_ACHIEVEMENTS:
+    case SCR_MINARCH:
         if (row == RA_NOTIFY) snprintf(out, size, "%s", T(notify_labels[i]));
         else snprintf(out, size, "%s", T(i ? STR_QM_ON : STR_QM_OFF));
         break;
@@ -472,8 +474,9 @@ static void qm_change(int screen, int row, int dir) {
             break;
         }
         break;
-    case SCR_ACHIEVEMENTS:
+    case SCR_MINARCH:
         switch (row) {
+        case MA_OVERLAYS: SetOverlays(!GetOverlays()); break;
         case RA_ENABLED: SetRAEnabled(!GetRAEnabled()); break;
         case RA_SOUND: SetRASound(!GetRASound()); break;
         case RA_NOTIFY: SetRANotify(qm_wrap(GetRANotify() + dir, NOTIFY_COUNT)); break;
@@ -508,7 +511,7 @@ static void qm_activate(int screen, int row) {
         }
         else qm_change(screen, row, 1);
         break;
-    case SCR_ACHIEVEMENTS:
+    case SCR_MINARCH:
         qm_change(screen, row, 1);
         break;
     case SCR_NETWORK: {
@@ -680,7 +683,7 @@ int QM_input(int* action) {
         else if (PAD_justPressed(BTN_A)) {
             switch (qm.shown[qm.item]) {
             case ITEM_SETTINGS: qm.screen = SCR_SETTINGS; break;
-            case ITEM_ACHIEVEMENTS: qm.screen = SCR_ACHIEVEMENTS; break;
+            case ITEM_MINARCH: qm.screen = SCR_MINARCH; break;
             case ITEM_NETWORK: qm.screen = SCR_NETWORK; break;
             case ITEM_TOOLS:
                 qm_close();
@@ -860,7 +863,7 @@ static void qm_drawRow(SDL_Surface* dst, int show_setting) {
 #define QM_OPTION_PADDING 8 // minarch's OPTION_PADDING
 static void qm_drawPage(SDL_Surface* dst, int show_setting) {
     static const int page_items[SCR_COUNT] = {
-        [SCR_SETTINGS] = ITEM_SETTINGS, [SCR_ACHIEVEMENTS] = ITEM_ACHIEVEMENTS, [SCR_NETWORK] = ITEM_NETWORK,
+        [SCR_SETTINGS] = ITEM_SETTINGS, [SCR_MINARCH] = ITEM_MINARCH, [SCR_NETWORK] = ITEM_NETWORK,
     };
     qm_drawTitle(dst, page_items[qm.screen]);
 

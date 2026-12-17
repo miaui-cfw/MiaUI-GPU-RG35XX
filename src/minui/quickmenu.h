@@ -2,7 +2,7 @@
 #define __QUICKMENU_H__
 
 // The Quick Menu MENU opens on the main menu: a row of round icons (Settings,
-// Achievements, Network, Tools, Collections, About) with the time above them, and
+// MinArch, Network, Tools, Collections, About) with the time above them, and
 // the pages behind them. GFX_* only, like nekobit_ui.
 
 #include "api.h"

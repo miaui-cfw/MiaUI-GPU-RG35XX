@@ -34,6 +34,10 @@ void SetRASound(int value);
 int GetRANotify(void); // RA_NOTIFY_*: 0 all, 1 unlocks, 2 general, 3 off
 void SetRANotify(int value);
 
+// Overlays (the pak's overlay.png over the game), set in minui, read by minarch
+int GetOverlays(void); // 0-1, 1 by default
+void SetOverlays(int value);
+
 int GetHDMI(void);
 void SetHDMI(int value); // 0-1
 

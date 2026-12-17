@@ -19,7 +19,8 @@ typedef struct Settings {
     int brightness;
     int headphones;
     int speaker;
-    int unused[2]; // for future use
+    int overlays_off; // 1: no game shows its pak's overlay.png (was unused: 0 in older files = shown)
+    int unused; // for future use
     // NOTE: doesn't really need to be persisted but still needs to be shared
     int jack; 
     int auto_sleep;  // index, see msettings.h
@@ -195,6 +196,17 @@ int GetRASound(void) { return settings->ra_sound; }
 void SetRASound(int value) { settings->ra_sound = value; }
 int GetRANotify(void) { return settings->ra_notify; }
 void SetRANotify(int value) { settings->ra_notify = value; }
+
+/**
+ * @brief The global overlay switch, set in minui's Quick Menu and read by minarch when a game starts.
+ * @return 1 when games may show their pak's overlay (the default), 0 when none does.
+ */
+int GetOverlays(void) { return !settings->overlays_off; }
+/**
+ * @brief Sets the global overlay switch.
+ * @param value 1 lets games show their overlay, 0 hides it in all of them.
+ */
+void SetOverlays(int value) { settings->overlays_off = !value; }
 
 int GetHDMI(void) {
     return 0;

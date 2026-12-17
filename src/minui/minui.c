@@ -17,6 +17,7 @@
 #include "nekobit.h"
 #include "nekobit_ui.h"
 #include "quickmenu.h"
+#include "launcherror.h"
 #include "collections.h"
 
 
@@ -1159,7 +1160,12 @@ static Array *getRoot(void)
     Array *root = Array_new();
 
     if (hasRecents())
-        Array_push(root, Entry_new(FAUX_RECENT_PATH, ENTRY_DIR));
+    { // the row's name comes from the folder path: show it in the system language
+        Entry *recent = Entry_new(FAUX_RECENT_PATH, ENTRY_DIR);
+        free(recent->name);
+        recent->name = strdup(T(STR_RECENTLY_PLAYED));
+        Array_push(root, recent);
+    }
 
     DIR *dh;
 
@@ -1206,7 +1212,12 @@ static Array *getRoot(void)
     if (hasCollections())
     {
         if (entries->count)
-            Array_push(root, Entry_new(COLLECTIONS_PATH, ENTRY_DIR));
+        { // as Recently Played: the row shows in the system language
+            Entry *collections = Entry_new(COLLECTIONS_PATH, ENTRY_DIR);
+            free(collections->name);
+            collections->name = strdup(T(STR_QM_COLLECTIONS));
+            Array_push(root, collections);
+        }
         else
         { // no visible systems, promote collections to root
             dh = opendir(COLLECTIONS_PATH);
@@ -2321,6 +2332,9 @@ int main(int argc, char *argv[])
     PWR_setCPUSpeed(CPU_SPEED_MENU);
     GFX_setVsync(VSYNC_STRICT);
 
+    // the last launch exited with an error: a modal over the list says so
+    LE_open(screen);
+
     int lastScreen = SCREEN_OFF;
 
     PAD_reset();
@@ -2363,7 +2377,7 @@ int main(int argc, char *argv[])
 
         PWR_update(&dirty, &show_setting, NULL, NULL);
 
-        int overlay = NBUI_isOpen() || QM_isOpen() || CM_isOpen() || delete_confirm;
+        int overlay = LE_isOpen() || NBUI_isOpen() || QM_isOpen() || CM_isOpen() || delete_confirm;
         int held = overlay ? HOLD_NONE : heldAction(show_setting);
         if (stack->count > 1 && !overlay &&
             (PAD_justPressed(BTN_SELECT) || PAD_justReleased(BTN_SELECT) || PAD_justPressed(BTN_START) || PAD_justReleased(BTN_START)))
@@ -2379,7 +2393,7 @@ int main(int argc, char *argv[])
         if (QM_update())
             dirty = 1;
 
-        int nb = NBUI_update(now, stack->count == 1 && !QM_isOpen() && !NBUI_isOpen() && !CM_isOpen());
+        int nb = NBUI_update(now, stack->count == 1 && !LE_isOpen() && !QM_isOpen() && !NBUI_isOpen() && !CM_isOpen());
         if (nb & NBUI_REDRAW)
             dirty = 1;
         if (nb & NBUI_SUMMONED) // NekoBit is fully out: now the overlay
@@ -2388,7 +2402,13 @@ int main(int argc, char *argv[])
             dirty = 1;
         }
 
-        if (NBUI_busy())
+        if (LE_isOpen())
+        {
+            // the last launch's error: it takes the buttons until it closes
+            if (LE_input())
+                dirty = 1;
+        }
+        else if (NBUI_busy())
         {
             // NekoBit is on its way up: the menu holds still
         }
@@ -2802,6 +2822,15 @@ int main(int argc, char *argv[])
                     }
                 }
 
+                // A collection list (Collections/Mario.txt) is a file, so it has no
+                // .media/bg.png of its own: its Collections/.media/Mario.png is its
+                // full-screen background instead of a thumbnail
+                if (entry->type == ENTRY_DIR && prefixMatch(COLLECTIONS_PATH "/", entry->path) && suffixMatch(".txt", entry->path))
+                {
+                    strcpy(bg_path, thumbpath);
+                    thumbpath[0] = '\0';
+                }
+
                 // A new selection hides the old art at once; its own is asked
                 // for when the selection has rested (see above), cached or not
                 if (strcmp(wanted_bg_path, bg_path))
@@ -2932,44 +2961,50 @@ int main(int argc, char *argv[])
                     GFX_blitMessage(font.large, (char *)T(STR_EMPTY_FOLDER), screen, &(SDL_Rect){0, 0, screen->w, screen->h});
                 }
 
-                // buttons
-                int lw = screen->w; // the left group's width: NekoBit's pill keeps clear of it
-                if (show_setting && !GetHDMI())
-                    GFX_blitHardwareHints(screen, show_setting);
-                else if (held == HOLD_FAV)
-                    lw = GFX_blitButtonGroup((char *[]){"Y", (char *)T(STR_FAV), NULL}, 0, screen, 0);
-                else if (held == HOLD_DELETE)
-                    lw = GFX_blitButtonGroup((char *[]){"X", (char *)T(STR_DELETE), NULL}, 0, screen, 0);
-                else if (can_resume)
-                    lw = GFX_blitButtonGroup((char *[]){"X", (char *)T(STR_RESUME), NULL}, 0, screen, 0);
-                else
-                    lw = GFX_blitButtonGroup((char *[]){
-                                            BTN_SLEEP == BTN_POWER ? "POWER" : "MENU",
-                                            (char *)(BTN_SLEEP == BTN_POWER ? T(STR_OFF) : simple_mode ? T(STR_SLEEP) : T(STR_INFO)),
-                                            NULL},
-                                        0, screen, 0);
+                // buttons (not under the error modal: they don't work while it's up)
+                if (!LE_isOpen())
+                {
+                    int lw = screen->w; // the left group's width: NekoBit's pill keeps clear of it
+                    if (show_setting && !GetHDMI())
+                        GFX_blitHardwareHints(screen, show_setting);
+                    else if (held == HOLD_FAV)
+                        lw = GFX_blitButtonGroup((char *[]){"Y", (char *)T(STR_FAV), NULL}, 0, screen, 0);
+                    else if (held == HOLD_DELETE)
+                        lw = GFX_blitButtonGroup((char *[]){"X", (char *)T(STR_DELETE), NULL}, 0, screen, 0);
+                    else if (can_resume)
+                        lw = GFX_blitButtonGroup((char *[]){"X", (char *)T(STR_RESUME), NULL}, 0, screen, 0);
+                    else
+                        lw = GFX_blitButtonGroup((char *[]){
+                                                BTN_SLEEP == BTN_POWER ? "POWER" : "MENU",
+                                                (char *)(BTN_SLEEP == BTN_POWER ? T(STR_OFF) : simple_mode ? T(STR_SLEEP) : T(STR_INFO)),
+                                                NULL},
+                                            0, screen, 0);
 
-                if (total == 0)
-                {
-                    if (stack->count > 1)
+                    if (total == 0)
                     {
-                        GFX_blitButtonGroup((char *[]){"B", (char *)T(STR_BACK), NULL}, 0, screen, 1);
-                    }
-                }
-                else
-                {
-                    if (stack->count > 1)
-                    {
-                        GFX_blitButtonGroup((char *[]){"B", (char *)T(STR_BACK), "A", (char *)T(STR_OPEN), NULL}, 1, screen, 1);
+                        if (stack->count > 1)
+                        {
+                            GFX_blitButtonGroup((char *[]){"B", (char *)T(STR_BACK), NULL}, 0, screen, 1);
+                        }
                     }
                     else
                     {
-                        int bw = GFX_blitButtonGroup((char *[]){"A", (char *)T(STR_OPEN), NULL}, 0, screen, 1);
-                        if (stack->count == 1) // NekoBit lives on the root menu, between the two groups
-                            NBUI_drawFace(screen, SCALE1(PADDING + BUTTON_MARGIN) + lw, screen->w - SCALE1(PADDING + BUTTON_MARGIN) - bw);
+                        if (stack->count > 1)
+                        {
+                            GFX_blitButtonGroup((char *[]){"B", (char *)T(STR_BACK), "A", (char *)T(STR_OPEN), NULL}, 1, screen, 1);
+                        }
+                        else
+                        {
+                            int bw = GFX_blitButtonGroup((char *[]){"A", (char *)T(STR_OPEN), NULL}, 0, screen, 1);
+                            if (stack->count == 1) // NekoBit lives on the root menu, between the two groups
+                                NBUI_drawFace(screen, SCALE1(PADDING + BUTTON_MARGIN) + lw, screen->w - SCALE1(PADDING + BUTTON_MARGIN) - bw);
+                        }
                     }
                 }
             }
+
+            if (LE_isOpen())
+                LE_draw(screen, show_setting);
 
             NBUI_drawBanner(screen);
             GFX_flip(screen);
