@@ -8,6 +8,8 @@ This custom firmware was born from a simple goal: to bring the absolute best of 
 
 This is a heavily optimized, highly opinionated OS designed to maximize performance and unlock new emulators with an uncompromising approach to SD card preservation.
 
+* If you are a developer, [follow our port guide](./DEVELOPER.md).
+
 ## 📋 Table of Contents
 - [🛡️ SD Card Preservation](#️-sd-card-preservation)
 - [🚀 Unleash the RG35XX Power!](#-unleash-the-rg35xx-power)

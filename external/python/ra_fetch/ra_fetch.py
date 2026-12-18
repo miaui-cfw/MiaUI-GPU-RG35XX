@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import array
 import getpass
+import glob
 import hashlib
 import json
 import os
@@ -68,8 +69,8 @@ DEFAULT_USER_AGENT = "RetroArch/1.16.0"
 # reference/reporting - the hash method is what actually matters.
 ###############################################################################
 
-WHOLE, NES, SNES, LYNX, PCE, A7800, N64, PSX, SEGACD, ARCADE = (
-    "whole", "nes", "snes", "lynx", "pce", "a7800", "n64", "psx", "segacd", "arcade")
+WHOLE, NES, SNES, LYNX, PCE, A7800, N64, PSX, SEGACD, ARCADE, NDS = (
+    "whole", "nes", "snes", "lynx", "pce", "a7800", "n64", "psx", "segacd", "arcade", "nds")
 
 CONSOLES = {
     # --- plain whole-file md5 -------------------------------------------
@@ -98,12 +99,14 @@ CONSOLES = {
     "SFC":       (3,  SNES),    # SNES (512-byte copier header)
     "SUPA":      (3,  SNES),    # SNES MSU-1
     "HANDY":     (13, LYNX),    # Atari Lynx (64-byte LNX header)
+    "A7800":     (51, A7800),   # Atari 7800 (128-byte A78 header)
     "PCE":       (8,  PCE),     # PC Engine (512-byte header)
 
     # --- special --------------------------------------------------------
     "N64":       (2,  N64),     # byteswapped to z64 before hashing
     "PS":        (12, PSX),     # boot executable name + contents
     "MDCD":      (9,  SEGACD),  # first 512 bytes of sector 0
+    "NDS":       (18, NDS),     # header + arm9/arm7 code + icon block
     # the arcade folders: one RA system, several cores (minarch's
     # common/utils.c RA_ARCADE_TAGS lists the same tags)
     "MAME":      (27, ARCADE),  # hash is the romset filename
@@ -126,7 +129,6 @@ UNSUPPORTED = {
     "DOOM":   "Doom engine",
     "DOSBOX": "MS-DOS (needs the whole game folder hashed)",
     "NEOCD":  "Neo Geo CD",
-    "NDS":    "Nintendo DS",
     "PSP":    "PSP",
     "X68":    "Sharp X68000",
     "FAKE8":  "Pico-8",
@@ -143,6 +145,10 @@ IGNORED_EXTS = {
 
 # disc images we can read directly
 DISC_EXTS = {".cue", ".bin", ".iso", ".img", ".chd"}
+
+# the PC Engine CD images rcheevos can hash (a CloneCD .ccd isn't one: minarch
+# routes it to RC_CONSOLE_PC_ENGINE_CD, where rcheevos fails, so it's skipped)
+PCE_CD_EXTS = {".cue", ".chd"}
 
 MAX_BUFFER_SIZE = 64 * 1024 * 1024  # matches rcheevos
 
@@ -210,6 +216,22 @@ def hash_lynx(path: Path) -> str | None:
 
 
 def hash_pce(path: Path) -> str | None:
+    """A PC Engine game. The CD games share the PCE folders with the
+    cartridges, so the extension decides, as in minarch's ra_consoleIdForTag
+    (RC_CONSOLE_PC_ENGINE_CD) and rcheevos' rc_hash_generate: a .cue or .chd
+    is a CD, a .m3u is its first disc, anything else is a cartridge."""
+    ext = path.suffix.lower()
+    if ext in PCE_CD_EXTS:
+        return hash_pce_cd(path)
+    if ext == ".ccd":
+        return None                           # rcheevos can't hash CloneCD either
+    if ext == ".m3u":
+        first = _m3u_first(path)
+        return hash_pce(first) if first and first.suffix.lower() != ".m3u" else None
+    return hash_pce_cart(path)
+
+
+def hash_pce_cart(path: Path) -> str | None:
     # 512 bytes more than a multiple of 8KB means there's a header
     if path.stat().st_size & 512:
         return _hash_skipping(path, 512)
@@ -375,8 +397,9 @@ class _DiscBase:
 class Disc(_DiscBase):
     """Plain CD image: raw 2352/2336 or cooked 2048."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, offset: int = 0):
         self.f = path.open("rb")
+        self.offset = offset                  # where the track starts in the file
         self.sector_size = 0
         self.header_size = 0
         self.first_sector = 0
@@ -386,7 +409,7 @@ class Disc(_DiscBase):
         # Sector 16 holds a volume descriptor containing "CD001". Try each
         # layout until one lines up - the .cue, if any, may well be lying.
         for size in (2352, 2336):
-            self.f.seek(16 * size)
+            self.f.seek(self.offset + 16 * size)
             head = self.f.read(32)
             if len(head) >= 32 and head[:12] == SYNC_PATTERN:
                 self.sector_size = size
@@ -397,7 +420,7 @@ class Disc(_DiscBase):
                 self.first_sector = ((m * 60) + s) * 75 + fr - 150 - 16
                 return
 
-        self.f.seek(16 * 2048)
+        self.f.seek(self.offset + 16 * 2048)
         head = self.f.read(32)
         if len(head) >= 6 and head[1:6] == b"CD001":
             self.sector_size = 2048
@@ -415,7 +438,7 @@ class Disc(_DiscBase):
     def read_sector(self, sector: int, length: int = 2048) -> bytes:
         if sector < self.first_sector:
             return b""
-        start = (sector - self.first_sector) * self.sector_size + self.header_size
+        start = self.offset + (sector - self.first_sector) * self.sector_size + self.header_size
         self.f.seek(start)
         return self.f.read(min(length, 2048))
 
@@ -992,6 +1015,89 @@ def _cue_first_bin(cue: Path) -> Path | None:
     return None
 
 
+def _cue_path(cue: Path, name: str) -> Path | None:
+    """A FILE named in a .cue, matched case-insensitively (cue sheets are often
+    written on another OS)."""
+    target = cue.parent / name
+    if target.exists():
+        return target
+    for sibling in cue.parent.iterdir():
+        if sibling.name.lower() == name.lower():
+            return sibling
+    return None
+
+
+def _cue_files(cue: Path) -> list[Path]:
+    """Every track file a .cue names: none of them is a game of its own."""
+    try:
+        text = cue.read_text(errors="replace")
+    except OSError:
+        return []
+    names = re.findall(r'^\s*FILE\s+(?:"([^"]+)"|(\S+))', text, re.I | re.M)
+    return [p for p in (_cue_path(cue, a or b) for a, b in names) if p]
+
+
+def _cue_first_data_track(cue: Path) -> tuple[Path, int] | None:
+    """The file and byte offset of the first data (MODE*) track of a .cue, as
+    rcheevos' cdreader_open_cue_track(RC_HASH_CDTRACK_FIRST_DATA) finds it: the
+    offset is the length of the earlier tracks in the same file (from their
+    first INDEX) plus this track's pregap (INDEX 00 to INDEX 01). A PC Engine
+    CD's first track is audio, so this is usually track 2."""
+    try:
+        text = cue.read_text(errors="replace")
+    except OSError:
+        return None
+    filename, file_offset, prev, cur = None, 0, None, None
+    for line in text.splitlines():
+        words = line.strip()
+        up = words.upper()
+        if up.startswith("FILE "):
+            m = re.match(r'FILE\s+(?:"([^"]+)"|(\S+))', words, re.I)
+            filename = (m.group(1) or m.group(2)) if m else None
+            file_offset, prev, cur = 0, None, None
+        elif up.startswith("TRACK "):
+            if cur and cur["data"] and cur["index1"] is not None:
+                break                         # the data track is complete
+            parts = words.split()
+            mode = parts[2].upper() if len(parts) > 2 else "AUDIO"
+            data = mode.startswith("MODE")
+            size = int(mode.split("/")[1]) if data and "/" in mode else 2352
+            prev, cur = cur, {"data": data, "size": size, "first": None, "index1": None}
+        elif up.startswith("INDEX ") and cur is not None:
+            m = re.match(r"INDEX\s+(\d+)\s+(\d+):(\d+):(\d+)", words, re.I)
+            if not m:
+                continue
+            frames = (int(m.group(2)) * 60 + int(m.group(3))) * 75 + int(m.group(4))
+            if cur["first"] is None:
+                cur["first"] = frames
+                if prev is not None and prev["first"] is not None:
+                    file_offset += (frames - prev["first"]) * prev["size"]
+            if int(m.group(1)) == 1:
+                cur["index1"] = frames
+                if cur["data"]:
+                    break
+    if not (cur and cur["data"] and cur["index1"] is not None and filename):
+        return None
+    path = _cue_path(cue, filename)
+    if path is None:
+        return None
+    return path, file_offset + (cur["index1"] - cur["first"]) * cur["size"]
+
+
+def _m3u_first(m3u: Path) -> Path | None:
+    """The first disc of a playlist (rcheevos hashes that one)."""
+    try:
+        lines = m3u.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        line = line.strip()
+        if line and not line.startswith("#"):
+            target = (m3u.parent / line)
+            return target if target.exists() else _cue_path(m3u, line)
+    return None
+
+
 def _open_disc(path: Path) -> _DiscBase | None:
     """Open a disc image. Raises ChdError if a CHD can't be read."""
     if path.suffix.lower() == ".chd":
@@ -1073,10 +1179,94 @@ def hash_segacd(path: Path) -> str | None:
         disc.close()
 
 
+def _hash_pce_track(disc: _DiscBase) -> str | None:
+    """rcheevos' rc_hash_pce_track. Sector 1 of the data track holds the boot
+    header: "PC Engine CD-ROM SYSTEM" at 32, the title in its last 22 bytes
+    (106..127), and the program's first sector (3 bytes) and length in sectors
+    (1 byte) at 0. The hash is the title plus those whole sectors. GameExpress
+    discs have no header but an ISO9660 BOOT.BIN, hashed on its own."""
+    first = disc.first_sector
+    head = disc.read_sector(first + 1, 128)
+    if len(head) < 128:
+        return None
+    if head[32:55] == b"PC Engine CD-ROM SYSTEM":
+        h = hashlib.md5(head[106:128])
+        sector = first + ((head[0] << 16) | (head[1] << 8) | head[2])
+        buf = bytearray(2048)                 # rcheevos hashes its 2 KB buffer as is
+        buf[:len(head)] = head
+        for i in range(head[3]):
+            data = disc.read_sector(sector + i, 2048)
+            buf[:len(data)] = data
+            h.update(buf)
+        return h.hexdigest()
+    found = disc.find_file("BOOT.BIN")
+    if found and found[0] and found[1] < MAX_BUFFER_SIZE:
+        return _md5(disc.read_file(found[0], found[1]))
+    return None
+
+
+def hash_pce_cd(path: Path) -> str | None:
+    """rcheevos' rc_hash_pce_cd: the first data track of a .cue or .chd."""
+    if path.suffix.lower() == ".chd":
+        disc: _DiscBase = ChdDisc(path)       # picks the first data track
+    else:
+        track = _cue_first_data_track(path)
+        if track is None:
+            return None
+        disc = Disc(*track)
+        if not disc.valid:
+            disc.close()
+            return None
+    try:
+        return _hash_pce_track(disc)
+    finally:
+        disc.close()
+
+
+def hash_nds(path: Path) -> str | None:
+    """A Nintendo DS game, as rcheevos' rc_hash_nintendo_ds: md5 of the first
+    0x160 bytes of the header, the arm9 and arm7 code blocks and the 0xA00
+    byte icon/title block (zero-padded when the file ends first). A 512-byte
+    SuperCard header in front is skipped.
+
+    Args:
+        path: The .nds file.
+
+    Returns:
+        The hash, or None when the arm9 + arm7 sizes say it isn't a DS rom.
+    """
+    with path.open("rb") as f:
+        header = f.read(512)
+        if len(header) != 512:
+            return None
+        offset = 0
+        if header[0:4] == b"\x2e\x00\x00\xea" and header[0xB0:0xB4] == b"\x44\x46\x96\x00":
+            offset = 512                      # SuperCard header
+            f.seek(offset)
+            header = f.read(512).ljust(512, b"\0")
+
+        def u32(at: int) -> int:
+            return int.from_bytes(header[at:at + 4], "little")
+
+        arm9_addr, arm9_size = u32(0x20), u32(0x2C)
+        arm7_addr, arm7_size = u32(0x30), u32(0x3C)
+        icon_addr = u32(0x68)
+        if arm9_size + arm7_size > 16 * 1024 * 1024:
+            return None                       # not a DS rom (rcheevos' sanity check)
+        h = hashlib.md5(header[:0x160])
+        f.seek(arm9_addr + offset)
+        h.update(f.read(arm9_size))
+        f.seek(arm7_addr + offset)
+        h.update(f.read(arm7_size))
+        f.seek(icon_addr + offset)
+        h.update(f.read(0xA00).ljust(0xA00, b"\0"))
+    return h.hexdigest()
+
+
 HASHERS = {
     WHOLE: hash_whole, NES: hash_nes, SNES: hash_snes, LYNX: hash_lynx,
     PCE: hash_pce, A7800: hash_7800, N64: hash_n64, PSX: hash_psx,
-    SEGACD: hash_segacd, ARCADE: hash_arcade,
+    SEGACD: hash_segacd, ARCADE: hash_arcade, NDS: hash_nds,
 }
 
 # a zipped game bigger than this isn't unpacked to be hashed
@@ -1185,6 +1375,20 @@ def folder_tag(folder: Path) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def _owned_tracks(files: list[Path]) -> set[Path]:
+    """Files that belong to a disc image rather than being games: every track
+    a .cue names, and a CloneCD set's .img/.sub next to its .ccd."""
+    owned: set[Path] = set()
+    for f in files:
+        ext = f.suffix.lower()
+        if ext == ".cue":
+            owned.update(p.resolve() for p in _cue_files(f))
+        elif ext == ".ccd":
+            owned.update(p.resolve() for p in f.parent.glob(glob.escape(f.stem) + ".*")
+                         if p.suffix.lower() in (".img", ".sub"))
+    return owned
+
+
 def find_roms(roms_dir: Path) -> tuple[list[tuple[str, Path]], list[str]]:
     """Returns [(tag, rom_path)] plus a list of notes about what was skipped."""
     found: list[tuple[str, Path]] = []
@@ -1205,13 +1409,8 @@ def find_roms(roms_dir: Path) -> tuple[list[tuple[str, Path]], list[str]]:
         method = CONSOLES[tag][1]
         files = sorted(p for p in folder.rglob("*") if p.is_file())
 
-        # when a .cue is present, hash that and ignore the .bin tracks it owns
-        owned: set[Path] = set()
-        for f in files:
-            if f.suffix.lower() == ".cue":
-                target = _cue_first_bin(f)
-                if target:
-                    owned.add(target.resolve())
+        # when a .cue is present, hash that and ignore the track files it owns
+        owned = _owned_tracks(files)
 
         for rom in files:
             ext = rom.suffix.lower()
@@ -1221,7 +1420,11 @@ def find_roms(roms_dir: Path) -> tuple[list[tuple[str, Path]], list[str]]:
                 continue
             if method in (PSX, SEGACD) and ext not in DISC_EXTS:
                 continue
-            if method not in (PSX, SEGACD, ARCADE) and ext in {".cue", ".iso", ".chd"}:
+            if method == PCE and ext == ".ccd":
+                notes.append(f"{rom.name}: CloneCD image, not hashable by rcheevos (use .cue or .chd), skipped")
+                continue
+            if method not in (PSX, SEGACD, ARCADE) and ext in {".cue", ".iso", ".chd"} and not (
+                    method == PCE and ext in PCE_CD_EXTS):
                 notes.append(f"{rom.name}: disc image under a cartridge system, skipped")
                 continue
             found.append((tag, rom))
