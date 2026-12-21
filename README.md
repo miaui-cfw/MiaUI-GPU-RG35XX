@@ -41,6 +41,7 @@ The most common point of failure in retro handhelds is SD card corruption. This 
 Most RG35XX distributions have the internal GPU disabled. Not MiaUI 🐱!!! We have unlocked massive performance gains by utilizing the PowerVR SGX544MP GPU.
 * **GPU (GL) Rendering in Minarch**: The emulator frontend now runs 3D cores natively on the GPU. Play Dreamcast (Flycast), PSP (PPSSPP), and Nintendo 64 (parallel-n64).
 * **Nintendo DS at Full Frame Rate**: DraStic now runs as a minarch core, with the same menu, save states and fast-forward as every other system, and games like Super Mario 64 DS hold a full 60 fps.
+* **GameMaker Games Built In**: The system ships [Butterscotch](https://github.com/miaui-cfw/Butterscotch-RG35XX/tree/rg35xx), a GameMaker runner drawn by the GPU, as `/usr/bin/butterscotch`.
 * **"Free" Hardware Scaling**: Scaling calculations have been offloaded from the CPU to the GPU. This results in significantly lower battery consumption and frees up enough processing power to make heavy cores and ports run at full speed.
 * **A Faster UI, Drawn Entirely by the GPU**: Everything on the screen (main menu, in-game menus, system tools) is GPU-rendered. And now when you are navigating on the menus the usage dropped to about 5% and Big game folders now open almost instantly!
 * **Lightning Fast Boot**: The original Koriki boot sequence was completely rewritten from scratch. From powering on to picking a game, the system now boots in just 3 to 6 seconds (depending on your SD card speed).

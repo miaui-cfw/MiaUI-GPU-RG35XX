@@ -1,0 +1,331 @@
+diff --git a/.gitignore b/.gitignore
+index 27584973..58997e5c 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -56,3 +56,6 @@ reicast-ios.xccheckout
+ *.a
+ .vscode/c_cpp_properties.json
+ 
++
++# RG35XX build outputs (build-rg35xx.sh)
++_out/
+diff --git a/Makefile b/Makefile
+index 3a4f1479..1fdd7859 100644
+--- a/Makefile
++++ b/Makefile
+@@ -391,6 +391,35 @@ else ifeq ($(platform), sun8i_legacy)
+ 	
+ #######################################
+ 
++# Anbernic RG35XX (Actions S500): Cortex-A9 with VFPv3 + NEON (no VFPv4/FMA, no integer divide), PowerVR SGX544 GLES2.
++# -O3 comes from OPTFLAGS; LTO is added after the LTO safeguard at the end (RG35XX_LTO= to build without it).
++# No -ffast-math / -Ofast: emulators need exact float behaviour.
++else ifeq ($(platform), rg35xx)
++	EXT ?= so
++	TARGET := $(TARGET_NAME)_libretro.$(EXT)
++	CROSS_COMPILE ?= /opt/rg35xx/bin/arm-buildroot-linux-gnueabihf-
++	CC = $(CROSS_COMPILE)gcc
++	CXX = $(CROSS_COMPILE)g++
++	AR = $(CROSS_COMPILE)ar
++	# cross build: the ARCH test near the end then assembles ngen_arm.S with gcc and the full CFLAGS (HOST_CPU, FEAT_AREC)
++	ARCH := arm
++	SHARED += -shared -Wl,--no-undefined -Wl,--version-script=link.T
++	fpic = -fPIC
++	LIBS += -lrt
++	ARM_FLOAT_ABI_HARD = 1
++	FORCE_GLES = 1
++	SINGLE_PREC_FLAGS = 1
++	RG35XX_ARCH := -marm -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard
++	RG35XX_STRIP ?= -s
++	CFLAGS += $(RG35XX_ARCH) -fomit-frame-pointer -fno-stack-protector -fno-ident -ffunction-sections -fdata-sections
++	LDFLAGS += $(RG35XX_ARCH) -Wl,--gc-sections -Wl,-O1 $(RG35XX_STRIP)
++	PLATFORM_EXT := unix
++	WITH_DYNAREC = arm
++	HAVE_GENERIC_JIT = 0
++	CORE_DEFINES += -DLOW_END
++
++#######################################
++
+ # Generic AArch64 Cortex-A53 OpenGL ES 2.0 target
+ else ifeq ($(platform), arm64_cortex_a53_gles2)
+ 	EXT ?= so
+@@ -1186,3 +1215,10 @@ clean:
+ CFLAGS := $(filter-out -flto -fuse-linker-plugin -fwhole-program,$(CFLAGS))
+ CXXFLAGS := $(filter-out -flto -fuse-linker-plugin -fwhole-program,$(CXXFLAGS))
+ LDFLAGS := $(filter-out -flto -fuse-linker-plugin -fwhole-program,$(LDFLAGS))
++
++# RG35XX: LTO on purpose, after the safeguard (the link needs the optimisation level too)
++ifeq ($(platform), rg35xx)
++RG35XX_LTO ?= -flto=auto
++CFLAGS  += $(RG35XX_LTO)
++LDFLAGS += $(RG35XX_LTO) -O3
++endif
+diff --git a/README-rg35xx.md b/README-rg35xx.md
+new file mode 100644
+index 00000000..4f839bf8
+--- /dev/null
++++ b/README-rg35xx.md
+@@ -0,0 +1,57 @@
++# MorpheusCast Xtreme on the RG35XX (MiaUI)
++
++Dreamcast libretro core (KMFDManic's reicast-based fork for low-end handhelds), built for the RG35XX:
++Cortex-A9 (VFPv3 + NEON), PowerVR SGX544, GLES2.
++
++## Build
++
++Inside the koriki-toolchain container:
++
++```sh
++cd /root/workspace/cores/morpheuscast_xtreme
++./build-rg35xx.sh          # -> _out/lto/km_morpheuscast_xtreme_libretro.so (-O3, LTO, stripped)
++./build-rg35xx.sh nolto    # same without LTO
++```
++
++The local changes are also saved as `cores/patches/morpheuscast_xtreme.patch` (the clone isn't tracked).
++
++## Install
++
++`/userdata/Cores/km_morpheuscast_xtreme_libretro.so`. It doesn't replace `flycast_libretro.so`.
++
++## Launch (the pak's launch.sh is yours to write)
++
++- Same as the current FLY.pak, only the core changes: `minarch.elf --gl "$CORES_PATH/km_morpheuscast_xtreme_libretro.so" "$ROM"`,
++  i.e. `EMU_EXE=km_morpheuscast_xtreme`. It needs `--gl` (GLES2 hardware rendering).
++- Working directory, HOME and the CPU speed are as in the current launch.sh (MinUI's game speed, 1.2 GHz).
++- minarch's core name is `km_morpheuscast_xtreme`, so its settings go to `/userdata/Profile/FLY-km_morpheuscast_xtreme/`.
++- BIOS and saves: `/userdata/Bios/FLY/dc/` (dc_boot.bin, dc_flash.bin; VMUs `vmu_save_A1.bin`... and `dc_nvmem.bin`
++  are written there), the same files Flycast uses.
++
++## FLY.pak/default.cfg
++
++Its `reicast_*` keys are read by this core (Flycast 2.7 reads `flycast_*`). One value is invalid for it:
++
++- `-reicast_sh4clock = 200`: this core's values are `d35` (57 MHz) ... `d10` (200 MHz) ... `d6` (333 MHz). minarch
++  doesn't find "200" and falls back to the FIRST entry, `d35` = 57 MHz, which slows games down internally.
++  Use `-reicast_sh4clock = d10` (200 MHz, stock) or `d16` (125 MHz, the fork's default). In Ikaruga, d10, d12 and
++  d16 gave the same frame rate (the GPU is the limit).
++- `reicast_auto_skip_frame` doesn't exist in this core (ignored).
++- `reicast_dpad_mode` (our option, "D-Pad Mode" under input): `dpad` = the Dreamcast D-Pad only, `stick` = the D-Pad
++  moves the analog stick only, `stick_dpad` (default) = both. The stick gets ±127 (±90 on the diagonals) while the
++  real stick is neutral; applies immediately. Verified on the device by reading `joyx`/`joyy`/`kcode` (2026-12-07).
++  Installed md5 `82e31e8b` (before: `02589976`).
++
++## Measured (1.2 GHz, vsync off)
++
++| Case | fps |
++|---|---|
++| Ikaruga stage 1, 640x480, fog on (pak config) | 24-27 |
++| Ikaruga, 320x240 (integer 2x on screen) | 28-34 |
++| Ikaruga, fog off | 28-34 |
++| Soulcalibur fight, 512x384 (core defaults) | 34-47 (depends on the stage) |
++
++- Ikaruga is GPU-bound: the main thread waits on the SGX about 60% of the time, and the emulator thread sleeps on a
++  full audio ring. Only resolution and fog move the frame rate.
++- With MinUI's vsync, 30 fps or more shows as 30.
++- Memory: Soulcalibur peaks at about 160-164 MB RSS during a fight (the low-memory killer acts at about 178 MB).
+diff --git a/build-rg35xx.sh b/build-rg35xx.sh
+new file mode 100755
+index 00000000..400bda16
+--- /dev/null
++++ b/build-rg35xx.sh
+@@ -0,0 +1,25 @@
++#!/bin/sh
++# Builds km_morpheuscast_xtreme_libretro.so for the RG35XX (platform=rg35xx in the Makefile).
++# Run inside the koriki-toolchain container. The build happens in a scratch copy, so the tree gets no objects.
++#
++#   ./build-rg35xx.sh [lto|nolto]    (default lto)  ->  _out/<variant>/km_morpheuscast_xtreme_libretro.so
++#   RG35XX_STRIP= ./build-rg35xx.sh  keeps the symbols (profiling)
++set -e
++SRC=$(cd "$(dirname "$0")" && pwd)
++VARIANT=${1:-lto}
++case "$VARIANT" in
++  lto)   LTO=-flto=auto ;;
++  nolto) LTO= ;;
++  *) echo "usage: $0 [lto|nolto]"; exit 1 ;;
++esac
++WORK=/tmp/mcx-build-$VARIANT
++rm -rf "$WORK"
++mkdir -p "$WORK"
++# everything but git data and earlier outputs
++tar -C "$SRC" --exclude=.git --exclude=_out -cf - . | tar -C "$WORK" -xf -
++make -C "$WORK" -j"$(nproc)" platform=rg35xx RG35XX_LTO="$LTO" RG35XX_STRIP="${RG35XX_STRIP--s}" \
++     GIT_VERSION="\" $(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)\"" > "$WORK.log" 2>&1 \
++  || { grep -E "error|undefined reference" "$WORK.log" | head -20; exit 1; }
++mkdir -p "$SRC/_out/$VARIANT"
++cp "$WORK/km_morpheuscast_xtreme_libretro.so" "$SRC/_out/$VARIANT/"
++ls -la "$SRC/_out/$VARIANT/km_morpheuscast_xtreme_libretro.so"
+diff --git a/core/libretro-common/glsm/glsm.c b/core/libretro-common/glsm/glsm.c
+index db6e12cc..e5d9abff 100644
+--- a/core/libretro-common/glsm/glsm.c
++++ b/core/libretro-common/glsm/glsm.c
+@@ -275,7 +275,10 @@ const GLubyte* rglGetString(GLenum name)
+    log_cb(RETRO_LOG_INFO, "glGetString.\n");
+ #endif
+ #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+-   glGetString(name);
++   /* the value was dropped (no return): undefined, and NULL with GCC 12 -O3, which crashed gl_init's strncmp */
++   return glGetString(name);
++#else
++   return NULL;
+ #endif
+ }
+ 
+diff --git a/core/libretro/libretro.cpp b/core/libretro/libretro.cpp
+index 658ae0c2..4102d753 100644
+--- a/core/libretro/libretro.cpp
++++ b/core/libretro/libretro.cpp
+@@ -111,6 +111,9 @@ static int astick_deadzone = 0;
+ static int trigger_deadzone = 0;
+ static bool digital_triggers = false;
+ static bool allow_service_buttons = false;
++/** D-Pad mode (core option _dpad_mode): what the D-Pad drives on a Dreamcast controller. */
++enum { DPAD_MODE_DPAD, DPAD_MODE_STICK, DPAD_MODE_STICK_DPAD };
++static int dpad_mode = DPAD_MODE_STICK_DPAD;
+ 
+ static bool libretro_supports_bitmasks = false;
+ 
+@@ -1051,6 +1054,16 @@ if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    if ( environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value )
+       input_set_deadzone_stick( atoi( var.value ) );
+ 
++   var.key = CORE_OPTION_NAME "_dpad_mode";
++   var.value = NULL;
++
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++      dpad_mode = !strcmp(var.value, "dpad")  ? DPAD_MODE_DPAD
++                : !strcmp(var.value, "stick") ? DPAD_MODE_STICK
++                : DPAD_MODE_STICK_DPAD;
++   else
++      dpad_mode = DPAD_MODE_STICK_DPAD;
++
+    var.key = CORE_OPTION_NAME "_trigger_deadzone";
+    var.value = NULL;
+ 
+@@ -1275,9 +1288,11 @@ void retro_run (void)
+ #if !defined(TARGET_NO_THREADS)
+    if (settings.rend.ThreadedRendering)
+    {
++      // A frontend that doesn't answer (minarch) isn't fast-forwarding: LimitFPS must still be set, or WriteSample
++      // never sends audio and the emulator thread runs unpaced
+       bool fastforward = false;
+-      if (environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fastforward))
+-         settings.aica.LimitFPS = !fastforward;
++      environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fastforward);
++      settings.aica.LimitFPS = !fastforward;
+ 
+       // On the first call, we start the emulator thread
+       if (first_run)
+@@ -2142,10 +2157,11 @@ void retro_unload_game(void)
+ 	   DEBUG_LOG(COMMON, "Waiting for emu thread......");
+ 	   if ( emu_in_thread )
+ 	   {
+-		   frontend_clear_thread_waits_cb(1,NULL) ;
++		   // RetroArch-only (GET_CLEAR_ALL_THREAD_WAITS_CB): NULL under minarch, whose audio waits are bounded
++		   if (frontend_clear_thread_waits_cb) frontend_clear_thread_waits_cb(1,NULL) ;
+ 		   DEBUG_LOG(COMMON, "Waiting for emu thread to end...");
+ 		   emu_thread.WaitToEnd();
+-		   frontend_clear_thread_waits_cb(0,NULL) ;
++		   if (frontend_clear_thread_waits_cb) frontend_clear_thread_waits_cb(0,NULL) ;
+ 	   }
+ 	   DEBUG_LOG(COMMON, "...Done");
+    }
+@@ -2910,6 +2926,12 @@ void UpdateInputState(u32 port)
+                   ret |= (1 << id);
+          }
+ 
++		   // -- D-Pad mode: in "Stick" the D-Pad no longer reaches the game as the D-Pad
++		   int16_t dpad = ret;
++		   if (dpad_mode == DPAD_MODE_STICK)
++		      ret &= ~((1 << RETRO_DEVICE_ID_JOYPAD_UP) | (1 << RETRO_DEVICE_ID_JOYPAD_DOWN) |
++		               (1 << RETRO_DEVICE_ID_JOYPAD_LEFT) | (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT));
++
+ 		   for (id = RETRO_DEVICE_ID_JOYPAD_B; id <= RETRO_DEVICE_ID_JOYPAD_X; ++id)
+ 			  setDeviceButtonStateMacro(ret, port, RETRO_DEVICE_JOYPAD, id);
+ 
+@@ -2918,6 +2940,18 @@ void UpdateInputState(u32 port)
+ 
+ 		   get_analog_stick( input_cb, port, RETRO_DEVICE_INDEX_ANALOG_LEFT, &(joyx[port]), &(joyy[port]) );
+ 
++		   /* D-Pad as the stick, for devices without one: only while the real stick
++		    * is neutral. Full deflection on the cardinals, 90 on the diagonals so
++		    * the stick stays inside its round gate. */
++		   if (dpad_mode != DPAD_MODE_DPAD && joyx[port] == 0 && joyy[port] == 0)
++		   {
++		      int dx = !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT)) - !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_LEFT));
++		      int dy = !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_DOWN))  - !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_UP));
++		      int mag = (dx && dy) ? 90 : 127;
++		      joyx[port] = (s8)(dx * mag);
++		      joyy[port] = (s8)(dy * mag);
++		   }
++
+ 
+ 		   //
+ 		   // -- triggers
+diff --git a/core/libretro/libretro_core_options.h b/core/libretro/libretro_core_options.h
+index b083225c..4b5fff96 100644
+--- a/core/libretro/libretro_core_options.h
++++ b/core/libretro/libretro_core_options.h
+@@ -174,17 +174,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+          { "400x300",    NULL },
+          { "512x384",    NULL },
+          { "640x480",    NULL },
+-         { "720x576",    NULL },
+-         { "800x600",    NULL },
+-         { "832x624",    NULL },
+-         { "960x720",    NULL },
+-         { "1024x768",   NULL },
+-         { "1280x960",   NULL },
+-         { "1440x1080",  NULL },
+-         { "1600x1200",  NULL },
+          { NULL, NULL },
+       },
+-      "512x384",
++      "640x480",
+    },
+    {
+       CORE_OPTION_NAME "_screen_rotation",
+@@ -452,6 +444,21 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "disabled",
+    },
++   {
++      CORE_OPTION_NAME "_dpad_mode",
++      "D-Pad Mode",
++      NULL,
++      "For devices without an analog stick. D-Pad: the Dreamcast D-Pad only. Stick: the D-Pad moves the analog stick only. Stick + D-Pad: both at once. The stick moves only while the real stick is neutral.",
++      NULL,
++      "input",
++      {
++         { "dpad",       "D-Pad" },
++         { "stick",      "Stick" },
++         { "stick_dpad", "Stick + D-Pad" },
++         { NULL, NULL },
++      },
++      "stick_dpad",
++   },
+    {
+       CORE_OPTION_NAME "_analog_stick_deadzone",
+       "Analog Stick Deadzone",
+diff --git a/core/rend/gles/postprocess.cpp b/core/rend/gles/postprocess.cpp
+index 1beb82fc..fd6fde1c 100644
+--- a/core/rend/gles/postprocess.cpp
++++ b/core/rend/gles/postprocess.cpp
+@@ -319,11 +319,16 @@ void PostProcessor::SelectFramebuffer()
+ {/*
+ 	if (framebuffer == 0)
+ 		Init();
+-	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);*/
+ }
+ 
++/**
++ * @brief Disabled in this fork, like Init/Term/SelectFramebuffer: the frame is already in the output framebuffer.
++ *        The comment used to swallow this definition, leaving Render undefined (a crash with PVR2 filtering on).
++ * @param output_fbo Unused.
++ */
+ void PostProcessor::Render(GLuint output_fbo)
+-{
++{/*
+ 	glcache.Disable(GL_SCISSOR_TEST);
+ 	glcache.Disable(GL_DEPTH_TEST);
+ 	glcache.Disable(GL_STENCIL_TEST);
