@@ -813,6 +813,7 @@ static uint32_t ra_consoleIdForTag(const char* tag, const char* rom_path) {
         { "MD",        RC_CONSOLE_MEGA_DRIVE },
         { "MD32X",     RC_CONSOLE_SEGA_32X },
         { "MDCD",      RC_CONSOLE_SEGA_CD },
+        { "MGBA",      RC_CONSOLE_GAMEBOY_ADVANCE },
         { "N64",       RC_CONSOLE_NINTENDO_64 },
         { "NDS",       RC_CONSOLE_NINTENDO_DS },  // the DraStic core: main RAM + DTCM via SET_MEMORY_MAPS
         { "NGP",       RC_CONSOLE_NEOGEO_POCKET },

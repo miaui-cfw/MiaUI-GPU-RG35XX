@@ -83,6 +83,7 @@ CONSOLES = {
     "GB":        (4,  WHOLE),
     "GBC":       (6,  WHOLE),
     "GBA":       (5,  WHOLE),
+    "MGBA":      (5,  WHOLE),   # GBA on the mGBA core
     "SGB":       (4,  WHOLE),   # Super Game Boy runs GB roms -> GB achievements
     "VB":        (28, WHOLE),   # Virtual Boy
     "PKM":       (24, WHOLE),   # Pokemon Mini
